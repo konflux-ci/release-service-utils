@@ -718,7 +718,9 @@ def submit_batch(batch_file: Path, config: SubmitConfig) -> None:
             service_account=config.service_account,
             pipeline_timeout=config.pipeline_timeout,
             task_timeout=config.task_timeout,
-            cleanup=False,
+            # Opt into same-pod preservation so concurrent batches are not deleted.
+            cleanup=True,
+            preserve_same_pod=True,
         )
         config.retry_safety_recorder.mark_unsafe_operation_completed(
             "Submitted container-signing requests.",
