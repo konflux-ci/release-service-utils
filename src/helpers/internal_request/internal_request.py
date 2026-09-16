@@ -101,8 +101,10 @@ Intended for clusters whose API includes the `InternalRequest` resource type
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import socket
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -114,6 +116,7 @@ from kubernetes import config as k8s_config
 from release_service_utils.helpers import retry
 from release_service_utils.helpers.logger import logger
 
+CREATOR_POD_LABEL = "internal-services.appstudio.openshift.io/creator-pod"
 PIPELINE_NAME_LABEL = "internal-services.appstudio.openshift.io/pipeline-name"
 PIPELINERUN_UID_LABEL = "internal-services.appstudio.openshift.io/pipelinerun-uid"
 TASK_GROUP_LABEL = "internal-services.appstudio.openshift.io/group-id"
@@ -133,6 +136,25 @@ _IR_GROUP = "appstudio.redhat.com"
 _IR_VERSION = "v1alpha1"
 _IR_PLURAL = "internalrequests"
 _NAMESPACE_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+
+
+def _hash_pod_name(pod_name: str) -> str:
+    """Return the first 16 hex characters of the MD5 hash of *pod_name*.
+
+    This produces a Kubernetes-label-safe value that distinguishes pods
+    across Tekton retries (each retry creates a new pod) while remaining
+    stable within a single attempt (all batches share the same pod).
+    """
+    return hashlib.md5(pod_name.encode(), usedforsecurity=False).hexdigest()[:16]
+
+
+def _get_pod_name() -> str:
+    """Return the current pod name, failing if the hostname is empty."""
+    pod_name = socket.gethostname()
+    if not pod_name:
+        msg = "Pod hostname could not be determined"
+        raise RuntimeError(msg)
+    return pod_name
 
 
 class InternalRequestWaitError(RuntimeError):
@@ -240,8 +262,10 @@ def build_payload(
     service_account: str | None,
 ) -> dict[str, Any]:
     """Build the InternalRequest manifest payload."""
+    creator_pod = _get_pod_name()
     merged_labels = dict(labels)
     merged_labels[PIPELINE_NAME_LABEL] = pipeline
+    merged_labels[CREATOR_POD_LABEL] = _hash_pod_name(creator_pod)
 
     payload: dict[str, Any] = {
         "apiVersion": "appstudio.redhat.com/v1alpha1",
@@ -474,44 +498,144 @@ def wait_for_completion(
     )
 
 
+def _cleanup_label_selector(pipeline: str, labels: Mapping[str, str]) -> str | None:
+    """Build the cleanup label selector, or return None when required labels are absent."""
+    pipelinerun_uid = _pipelinerun_uid_from_labels(labels)
+    if not pipelinerun_uid:
+        return None
+
+    selector = f"{PIPELINERUN_UID_LABEL}={pipelinerun_uid},{PIPELINE_NAME_LABEL}={pipeline}"
+    group_id = labels.get(TASK_GROUP_LABEL, "")
+    if group_id:
+        selector = f"{selector},{TASK_GROUP_LABEL}={group_id}"
+    return selector
+
+
 def cleanup_existing_requests(
     *,
     pipeline: str,
     labels: Mapping[str, str],
+    preserve_same_pod: bool = False,
     k8s_api: k8s_client.CustomObjectsApi | None = None,
 ) -> None:
-    """Delete prior InternalRequests for the same pipeline run and pipeline name."""
+    """Delete prior InternalRequests for the same pipeline run and pipeline name.
+
+    The list selector always includes ``pipelinerun-uid`` and ``pipeline-name``.
+    When ``group-id`` (TaskRun UID) is present on *labels*, it is also included so
+    cleanup stays scoped to retries of the same managed TaskRun.
+
+    By default every matched request is deleted. When *preserve_same_pod* is true,
+    requests stamped with this pod's ``creator-pod`` label are kept (concurrent
+    same-attempt batches) and only requests with a different or missing
+    ``creator-pod`` are deleted (prior Tekton retry orphans).
+    """
     if k8s_api is None:
         k8s_api = _default_k8s_api()
 
     pipelinerun_uid = _pipelinerun_uid_from_labels(labels)
-    if not pipelinerun_uid:
+    label_selector = _cleanup_label_selector(pipeline, labels)
+    if label_selector is None:
+        logger.info("Cleanup skipped for pipeline=%s: no pipelinerun-uid label", pipeline)
         return
 
-    label_selector = (
-        f"{PIPELINERUN_UID_LABEL}={pipelinerun_uid}," f"{PIPELINE_NAME_LABEL}={pipeline}"
-    )
-    items = _fetch_internal_requests(name=None, label_selector=label_selector, k8s_api=k8s_api)
-    if not items:
+    group_id = labels.get(TASK_GROUP_LABEL, "")
+    creator_hash = ""
+    if preserve_same_pod:
+        resolved_pod = _get_pod_name()
+        creator_hash = _hash_pod_name(resolved_pod)
+        logger.info(
+            "Cleanup scanning InternalRequests: pipeline=%s, pipelinerun-uid=%s, "
+            "group-id=%s, pod=%s, creator-pod=%s, preserve_same_pod=%s",
+            pipeline,
+            pipelinerun_uid,
+            group_id or "<none>",
+            resolved_pod,
+            creator_hash,
+            preserve_same_pod,
+        )
+    else:
+        logger.info(
+            "Cleanup scanning InternalRequests: pipeline=%s, pipelinerun-uid=%s, "
+            "group-id=%s, preserve_same_pod=%s",
+            pipeline,
+            pipelinerun_uid,
+            group_id or "<none>",
+            preserve_same_pod,
+        )
+
+    try:
+        items = _fetch_internal_requests(
+            name=None, label_selector=label_selector, k8s_api=k8s_api
+        )
+    except k8s_client.ApiException:
+        logger.error("Cleanup could not list InternalRequests; no deletion performed")
+        raise
+
+    siblings = []
+    to_delete = []
+    for item in items:
+        if not isinstance(item, dict):
+            logger.warning("Cleanup ignoring invalid InternalRequest entry")
+            continue
+        metadata = item.get("metadata", {})
+        ir_name = metadata.get("name")
+        if not isinstance(ir_name, str) or not ir_name:
+            logger.warning("Cleanup ignoring InternalRequest with invalid name")
+            continue
+        if (
+            preserve_same_pod
+            and (metadata.get("labels") or {}).get(CREATOR_POD_LABEL) == creator_hash
+        ):
+            siblings.append(item)
+        else:
+            to_delete.append(item)
+
+    if preserve_same_pod:
+        logger.info(
+            "Cleanup found %d InternalRequest(s): preserving %d same-pod sibling(s), "
+            "deleting %d with a different or missing creator-pod "
+            "(pipeline=%s, pipelinerun-uid=%s, group-id=%s, creator-pod=%s)",
+            len(items),
+            len(siblings),
+            len(to_delete),
+            pipeline,
+            pipelinerun_uid,
+            group_id or "<none>",
+            creator_hash,
+        )
+    else:
+        logger.info(
+            "Cleanup found %d InternalRequest(s): deleting %d "
+            "(pipeline=%s, pipelinerun-uid=%s, group-id=%s)",
+            len(items),
+            len(to_delete),
+            pipeline,
+            pipelinerun_uid,
+            group_id or "<none>",
+        )
+
+    if not to_delete:
+        logger.info("Cleanup: no InternalRequests will be deleted")
         return
 
     namespace = _get_namespace()
 
-    logger.info("Found existing InternalRequests from prior attempts. Cleaning up...")
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        ir_name = item.get("metadata", {}).get("name")
-        if not isinstance(ir_name, str) or not ir_name:
-            continue
-        logger.info("Deleting InternalRequest %s...", ir_name)
-        k8s_api.delete_namespaced_custom_object(
-            group=_IR_GROUP,
-            version=_IR_VERSION,
-            namespace=namespace,
-            plural=_IR_PLURAL,
-            name=ir_name,
-        )
+    for item in to_delete:
+        ir_name = item["metadata"]["name"]
+        logger.info("Deleting InternalRequest %s", ir_name)
+        try:
+            k8s_api.delete_namespaced_custom_object(
+                group=_IR_GROUP,
+                version=_IR_VERSION,
+                namespace=namespace,
+                plural=_IR_PLURAL,
+                name=ir_name,
+            )
+        except k8s_client.ApiException as exc:
+            if exc.status == 404:
+                logger.info("InternalRequest %s already deleted", ir_name)
+                continue
+            raise
         _wait_for_deletion(ir_name, namespace, k8s_api)
         logger.info("Deleted InternalRequest %s", ir_name)
 
@@ -592,6 +716,7 @@ def create(
     task_timeout: str = "0h55m0s",
     finally_timeout: str = "0h5m0s",
     cleanup: bool = True,
+    preserve_same_pod: bool = False,
     k8s_api: k8s_client.CustomObjectsApi | None = None,
 ) -> str:
     """Create an InternalRequest and optionally wait for it to complete.
@@ -600,8 +725,9 @@ def create(
     the InternalRequest completes using the same semantics as the bash utility.
 
     When *cleanup* is false it skips deleting prior InternalRequests for the same
-    pipeline run. Set this when multiple InternalRequests are created
-    concurrently with the same labels.
+    pipeline run. When cleanup is enabled, matched requests are deleted by default.
+    Set *preserve_same_pod* for concurrent same-pod batches (for example signing)
+    so cleanup keeps this pod's requests and only removes prior-retry orphans.
     """
     if not pipeline:
         msg = "pipeline is required"
@@ -628,7 +754,14 @@ def create(
     if k8s_api is None:
         k8s_api = _default_k8s_api()
     if cleanup:
-        cleanup_existing_requests(pipeline=pipeline, labels=merged_labels, k8s_api=k8s_api)
+        cleanup_existing_requests(
+            pipeline=pipeline,
+            labels=merged_labels,
+            preserve_same_pod=preserve_same_pod,
+            k8s_api=k8s_api,
+        )
+    else:
+        logger.info("Cleanup skipped for pipeline=%s: cleanup=False", pipeline)
 
     payload = build_payload(
         pipeline=pipeline,

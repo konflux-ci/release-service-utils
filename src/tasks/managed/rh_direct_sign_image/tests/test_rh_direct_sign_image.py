@@ -982,7 +982,8 @@ def test_submit_batch_calls_create_with_expected_params(tmp_path: Path) -> None:
     assert call_kwargs.kwargs["pipeline_timeout"] == "0h30m0s"
     assert call_kwargs.kwargs["task_timeout"] == "0h25m0s"
     assert call_kwargs.kwargs["service_account"] == "signing-pipeline-sa"
-    assert call_kwargs.kwargs["cleanup"] is False
+    assert call_kwargs.kwargs["cleanup"] is True
+    assert call_kwargs.kwargs["preserve_same_pod"] is True
     retry_recorder.mark_unsafe_operation_started.assert_called_once()
     retry_recorder.mark_unsafe_operation_completed.assert_called_once()
 
