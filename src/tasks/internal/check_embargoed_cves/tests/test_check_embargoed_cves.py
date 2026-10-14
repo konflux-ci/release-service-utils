@@ -225,7 +225,12 @@ def test_run_check_wraps_kinit_called_process_error(sa_mount: Path, tmp_path: Pa
     krb5 = _minimal_krb5(tmp_path / "k5.conf")
 
     def _kfail(*_a: object, **_k: object) -> None:
-        raise subprocess.CalledProcessError(1, "kinit")
+        raise subprocess.CalledProcessError(
+            1,
+            "kinit",
+            output="kinit stdout output",
+            stderr="kinit stderr output",
+        )
 
     with pytest.raises(tekton.CheckStepError) as e:
         check_embargoed_cves.run_check(
@@ -237,6 +242,9 @@ def test_run_check_wraps_kinit_called_process_error(sa_mount: Path, tmp_path: Pa
             krb5_template=krb5,
         )
     assert "logging in with Kerberos (kinit)" in str(e.value)
+    assert isinstance(e.value.__cause__, subprocess.CalledProcessError)
+    assert e.value.__cause__.stdout == "kinit stdout output"
+    assert e.value.__cause__.stderr == "kinit stderr output"
 
 
 def test_run_check_wraps_get_token_errors(sa_mount: Path, tmp_path: Path) -> None:

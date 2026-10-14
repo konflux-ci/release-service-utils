@@ -137,6 +137,35 @@ def test_reserve_errata_live_id_krb5_read_error(tmp_path: Path) -> None:
         )
 
 
+def test_reserve_errata_live_id_wraps_kinit_failure(tmp_path: Path) -> None:
+    """Wrap a failed Kerberos login before reserving an Errata ID."""
+    mount = tmp_path / "errata"
+    _write_errata_mount(mount)
+    krb5 = tmp_path / "k5.conf"
+    krb5.write_text("[libdefaults]\n", encoding="utf-8")
+
+    def _kinit_failure(*_args: object, **_kwargs: object) -> None:
+        raise subprocess.CalledProcessError(
+            1,
+            "kinit",
+            output="kinit stdout output",
+            stderr="kinit stderr output",
+        )
+
+    with pytest.raises(tekton.CheckStepError, match="logging in with Kerberos") as exc_info:
+        create_advisory.create_advisory._reserve_errata_live_id(
+            "https://errata/api/v1",
+            mount,
+            stderr_path=None,
+            krb5_template=krb5,
+            kinit_fn=_kinit_failure,
+        )
+
+    assert isinstance(exc_info.value.__cause__, subprocess.CalledProcessError)
+    assert exc_info.value.__cause__.stdout == "kinit stdout output"
+    assert exc_info.value.__cause__.stderr == "kinit stderr output"
+
+
 def test_reserve_errata_live_id_request_failure_logs_stderr(tmp_path: Path) -> None:
     """Append reserve POST failures to the optional stderr log."""
     mount = tmp_path / "errata"
