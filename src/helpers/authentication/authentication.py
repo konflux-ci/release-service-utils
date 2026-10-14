@@ -132,13 +132,26 @@ def kinit_with_retry(
         p = subprocess.run(
             ["kinit", princ, "-k", "-t", str(keytab)],
             check=False,
+            capture_output=True,
+            text=True,
+            errors="replace",
             env={**os.environ, **extra_env},
         )
         if p.returncode == 0:
+            if p.stderr:
+                logger.debug("kinit succeeded. stderr: %s", p.stderr)
             return
+        logger.error(
+            "kinit failed with exit code %d. stdout: %r stderr: %r",
+            p.returncode,
+            p.stdout,
+            p.stderr,
+        )
         raise subprocess.CalledProcessError(
             p.returncode,
             f"kinit {princ} -k -t {keytab!s}",
+            output=p.stdout,
+            stderr=p.stderr,
         )
 
     retry.retry_with_exponential_backoff(
