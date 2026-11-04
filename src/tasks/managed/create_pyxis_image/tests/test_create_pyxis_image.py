@@ -319,6 +319,7 @@ class TestProcessComponent:
         process_helm_charts: bool = False,
         include_layers: bool = False,
         append_tags: str = "false",
+        is_fbc: bool = False,
         retry_safety_recorder: MagicMock | None = None,
     ) -> dict[str, Any] | None:
         data_dir = tmp_path / "release"
@@ -336,6 +337,7 @@ class TestProcessComponent:
             process_helm_charts=process_helm_charts,
             data_dir=data_dir,
             snapshot_dir=Path("results"),
+            is_fbc=is_fbc,
             retry_safety_recorder=retry_safety_recorder
             or create_pyxis_image.retry_safety.RetrySafetyRecorder.disabled(),
         )
@@ -1080,24 +1082,21 @@ class TestProcessComponent:
         mock_cleanup,
         tmp_path: Path,
     ) -> None:
-        """Use tag-based pullspec for FBC operator-index repositories."""
+        """Use tag-based pullspec when data.json has an fbc key."""
         snap = _snapshot(
             [
                 _component(
                     repositories=[
-                        _repo(
-                            url="quay.io/redhat-prod/redhat-operator-index",
-                            tags=["v4.17"],
-                        ),
+                        _repo(url="registry.io/image1", tags=["v4.12", "v4.12-1"]),
                     ]
                 ),
             ]
         )
-        result = self._call(tmp_path, snap=snap)
+        result = self._call(tmp_path, snap=snap, is_fbc=True)
         assert result is not None
         mock_skopeo.assert_called_once()
         inspected_ref = mock_skopeo.call_args[0][0]
-        assert inspected_ref == "quay.io/redhat-prod/redhat-operator-index:v4.17"
+        assert inspected_ref == "registry.io/image1:v4.12"
 
     @patch(f"{TASK}.cleanup_tags_with_retry")
     @patch(
@@ -1127,7 +1126,7 @@ class TestProcessComponent:
         return_value=None,
     )
     @patch(f"{TASK}._write_auth_file")
-    def test_fbc_preview_index_uses_tag_based_pullspec(
+    def test_operator_index_name_without_fbc_uses_digest_pullspec(
         self,
         mock_auth,
         mock_docker,
@@ -1138,7 +1137,7 @@ class TestProcessComponent:
         mock_cleanup,
         tmp_path: Path,
     ) -> None:
-        """Use tag-based pullspec for FBC preview-operator-index repositories."""
+        """Ignore the repository name when data.json has no fbc key."""
         snap = _snapshot(
             [
                 _component(
@@ -1154,7 +1153,7 @@ class TestProcessComponent:
         result = self._call(tmp_path, snap=snap)
         assert result is not None
         inspected_ref = mock_skopeo.call_args[0][0]
-        assert inspected_ref == "quay.io/redhat-prod/preview-operator-index:v4.18"
+        assert inspected_ref.startswith("quay.io/redhat-prod/preview-operator-index@sha256:")
 
     @patch(f"{TASK}.cleanup_tags_with_retry")
     @patch(
@@ -1472,6 +1471,54 @@ class TestRun:
         cfg = kwargs["config"]
         assert cfg.include_layers is True
         assert cfg.append_tags == "true"
+
+    @pytest.mark.parametrize(
+        ("fbc", "expected"),
+        [
+            ({"publishingCredentials": "c"}, True),
+            ({}, True),
+            (None, False),
+            (False, False),
+            ("missing", False),
+        ],
+    )
+    @patch(f"{TASK}.process_component")
+    def test_is_fbc_from_data(
+        self,
+        mock_process,
+        tmp_path: Path,
+        fbc: Any,
+        expected: bool,
+    ) -> None:
+        """Set is_fbc like ``jq -e '.fbc'``: missing, null, false are non-FBC."""
+        data = _data()
+        if fbc != "missing":
+            data["fbc"] = fbc
+        data_dir, snapshot_file, data_file, _, result_file = _setup(
+            tmp_path,
+            snap=_snapshot([_component()]),
+            data=data,
+        )
+        mock_process.return_value = {
+            "containerImage": "img",
+            "componentIndex": 0,
+            "pyxisImages": [],
+        }
+        create_pyxis_image.run(
+            server="stage",
+            snapshot_file=snapshot_file,
+            data_file=data_file,
+            certified="false",
+            is_latest="false",
+            rh_push="false",
+            process_helm_charts=False,
+            concurrent_limit=4,
+            pyxis_data_path_result=result_file,
+            data_dir=data_dir,
+            snapshot_path_relative="results/snapshot.json",
+        )
+        _, kwargs = mock_process.call_args
+        assert kwargs["config"].is_fbc is expected
 
 
 # ── _parse_args ─────────────────────────────────────────────────────
