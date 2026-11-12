@@ -51,6 +51,13 @@ def is_insufficient_scope_error(exc: BaseException) -> bool:
     return "insufficient_scope" in str(exc).lower()
 
 
+def is_not_found_error(exc: BaseException) -> bool:
+    """Return True when *exc* is a GitLab 404."""
+    if not isinstance(exc, GitlabError):
+        return False
+    return getattr(exc, "response_code", None) == 404
+
+
 def _validate_positive_finite(name: str, value: float) -> None:
     """Reject non-finite or non-positive timing values before polling."""
     if not math.isfinite(value) or value <= 0:
@@ -341,6 +348,51 @@ def iter_open_merge_requests(
         page += 1
 
 
+def commit_is_ancestor_of(project: Any, commit_sha: str, ref: str) -> bool:
+    """Return True when *commit_sha* is *ref* or an ancestor of *ref*.
+
+    Uses GitLab's merge-base API so callers do not need a local clone. No
+    common ancestor (unrelated histories, HTTP 404) returns False.
+    """
+    if not commit_sha or not ref:
+        return False
+    try:
+        merge_base = project.repository_merge_base([ref, commit_sha])
+    except GitlabError as exc:
+        if is_not_found_error(exc):
+            return False
+        raise
+    if isinstance(merge_base, dict):
+        base_sha = merge_base.get("id")
+    else:
+        base_sha = getattr(merge_base, "id", None)
+    if not base_sha:
+        return False
+    return str(base_sha).lower() == commit_sha.lower()
+
+
+def iter_branches(
+    project: Any,
+    *,
+    search: str | None = None,
+    per_page: int = 100,
+) -> Iterator[Any]:
+    """Yield repository branches for an already-resolved *project*."""
+    page = 1
+    while True:
+        list_kwargs: dict[str, Any] = {
+            "per_page": per_page,
+            "page": page,
+        }
+        if search is not None:
+            list_kwargs["search"] = search
+        batch = project.branches.list(**list_kwargs)
+        if not batch:
+            break
+        yield from batch
+        page += 1
+
+
 def find_open_merge_request_by_source_branch(
     gitlab_client: Gitlab,
     repository: str,
@@ -469,6 +521,11 @@ def close_merge_request(merge_request: Any) -> None:
     """Close an open merge request."""
     merge_request.state_event = "close"
     merge_request.save()
+
+
+def add_merge_request_note(merge_request: Any, body: str) -> None:
+    """Add a comment on *merge_request*."""
+    merge_request.notes.create({"body": body})
 
 
 def delete_remote_branch(gitlab_client: Gitlab, repository: str, branch: str) -> None:
