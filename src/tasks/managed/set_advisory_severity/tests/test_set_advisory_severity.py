@@ -348,10 +348,8 @@ class TestMain:
         _write_data(data_file, {"releaseNotes": {"type": "RHBA"}})
         self._set_env(monkeypatch, data_file)
         with pytest.raises(SystemExit) as exc_info:
-            runpy.run_module(
-                f"{TASK}.set_advisory_severity",
-                run_name="__main__",
-            )
+            script_path = Path(set_advisory_severity.set_advisory_severity.__file__)
+            runpy.run_path(str(script_path), run_name="__main__")
         assert exc_info.value.code == 0
 
     def test_package_main(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
