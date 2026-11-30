@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +14,7 @@ from release_service_utils.tasks.managed.push_disk_images import (
     extract_disk_image_files,
     main,
     prepare_snapshot,
+    push_disk_images as task_mod,
     resolve_cdn_env_config,
     run,
     write_results_file,
@@ -561,10 +563,6 @@ class TestMain:
             ),
             pytest.raises(SystemExit) as exc_info,
         ):
-            import runpy
-
-            runpy.run_module(
-                "release_service_utils.tasks.managed.push_disk_images.push_disk_images",
-                run_name="__main__",
-            )
+            script_path = Path(task_mod.__file__)
+            runpy.run_path(str(script_path), run_name="__main__")
         assert exc_info.value.code == 0
