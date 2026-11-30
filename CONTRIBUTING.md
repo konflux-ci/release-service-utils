@@ -130,8 +130,9 @@ This project follows specific Python coding standards:
 ### File Organization
 
 - **Helpers**: Cross-cutting helpers go in `src/helpers/`
-- **Task scripts**: Task implementations go in `src/tasks/internal/`, `src/tasks/managed/` and
-  `src/tasks/aux/`
+- **Task scripts**: Tekton task implementations go in `src/tasks/internal/`,
+  `src/tasks/managed/` and `src/tasks/aux/`
+- **Standalone scripts**: CronJobs and other ops CLIs go in `src/scripts/`
 - **Utilities**: General utilities go in `utils/`
 - **Templates**: Jinja2 templates go in `templates/`
 
