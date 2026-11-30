@@ -6,6 +6,7 @@ import hashlib
 import subprocess
 import tarfile
 from pathlib import Path
+from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
@@ -93,8 +94,12 @@ def test_run_single_arch_pushes(tmp_path: Path) -> None:
     _single_arch_tree(data_dir)
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
+    retry_recorder = MagicMock()
 
     with (
+        patch(
+            f"{TASK}.retry_safety.RetrySafetyRecorder.from_env", return_value=retry_recorder
+        ),
         patch(f"{TASK}.gitlab.configure_git_oauth2_auth") as mock_auth,
         patch(f"{TASK}.git.clone", return_value=repo_dir) as mock_clone,
         patch(f"{TASK}.git.configure_git_global_user") as mock_identity,
@@ -152,6 +157,8 @@ def test_run_single_arch_pushes(tmp_path: Path) -> None:
         retries=0,
         rebase_branch="main",
     )
+    retry_recorder.mark_unsafe_operation_started.assert_called_once()
+    retry_recorder.mark_unsafe_operation_completed.assert_called_once()
 
 
 def test_run_extracts_tarball_before_push(tmp_path: Path) -> None:

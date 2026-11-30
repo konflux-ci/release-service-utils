@@ -6,7 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from release_service_utils.helpers import file, internal_request, tekton
+from release_service_utils.helpers import file, internal_request, retry_safety, tekton
 from release_service_utils.helpers.logger import logger
 
 _DEFAULT_KERBEROS_KEYTAB = "keytab"
@@ -77,6 +77,7 @@ def run(
     result_path: Path,
 ) -> None:
     """Create a direct-rpm-signing InternalRequest and record the signed OCI artifact."""
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     data = file.load_json_dict(data_dir / data_path)
     artifacts_json = file.load_json_dict(data_dir / artifacts_json_path)
 
@@ -92,18 +93,27 @@ def run(
         signing_repo=signing_repo,
         signing_revision=signing_revision,
     )
+    request_timeout_seconds = int(request_timeout)
 
     logger.info("Creating InternalRequest to sign RPMs...")
     try:
+        retry_safety_recorder.mark_unsafe_operation_started(
+            "Started submitting the direct RPM signing request.",
+            details={"pipeline_run_uid": pipeline_run_uid},
+        )
         ir_name = internal_request.create(
             "direct-rpm-signing",
             params=params,
             labels={internal_request.PIPELINERUN_UID_LABEL: pipeline_run_uid},
             sync=True,
-            timeout=int(request_timeout),
+            timeout=request_timeout_seconds,
             service_account=service_account,
             pipeline_timeout=pipeline_timeout,
             task_timeout=task_timeout,
+        )
+        retry_safety_recorder.mark_unsafe_operation_completed(
+            "Submitted the direct RPM signing request.",
+            details={"pipeline_run_uid": pipeline_run_uid},
         )
     except internal_request.InternalRequestWaitError as err:
         raise RuntimeError(str(err)) from err

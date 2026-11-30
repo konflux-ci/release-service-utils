@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from azure.core.exceptions import ResourceExistsError
 
 from release_service_utils.tasks.managed.push_oot_kmods_to_azure import (
     main,
@@ -89,6 +88,8 @@ def _run_with_service(
     container: str = "mock-container",
 ) -> MagicMock:
     """Call run() with patched Azure clients and return the BlobServiceClient mock."""
+    if not isinstance(service.get_container_client.return_value.exists.return_value, bool):
+        service.get_container_client.return_value.exists.return_value = False
     with (
         patch(f"{TASK}.ClientSecretCredential") as mock_cred,
         patch(f"{TASK}.BlobServiceClient", return_value=service) as mock_svc,
@@ -119,7 +120,11 @@ def test_run_single_arch_uploads(tmp_path: Path) -> None:
     _single_arch_tree(data_dir)
     service = MagicMock()
 
-    _run_with_service(tmp_path, data_dir, service)
+    retry_recorder = MagicMock()
+    with patch(
+        f"{TASK}.retry_safety.RetrySafetyRecorder.from_env", return_value=retry_recorder
+    ):
+        _run_with_service(tmp_path, data_dir, service)
 
     service.create_container.assert_called_once_with("mock-container")
     blobs = _uploaded_blobs(service)
@@ -135,6 +140,16 @@ def test_run_single_arch_uploads(tmp_path: Path) -> None:
     assert blob_client.upload_blob.call_count == len(blobs)
     for call in blob_client.upload_blob.call_args_list:
         assert call.kwargs["overwrite"] is True
+    assert retry_recorder.mark_unsafe_operation_started.call_count == len(blobs) + 1
+    assert retry_recorder.mark_unsafe_operation_completed.call_count == len(blobs) + 1
+    retry_recorder.mark_unsafe_operation_started.assert_any_call(
+        "Started creating Azure Blob Storage container.",
+        details={"container": "mock-container"},
+    )
+    retry_recorder.mark_unsafe_operation_completed.assert_any_call(
+        "Created Azure Blob Storage container.",
+        details={"container": "mock-container"},
+    )
 
 
 def test_run_extracts_tarball_before_upload(tmp_path: Path) -> None:
@@ -259,12 +274,19 @@ def test_run_container_already_exists(tmp_path: Path) -> None:
     data_dir.mkdir()
     _single_arch_tree(data_dir)
     service = MagicMock()
-    service.create_container.side_effect = ResourceExistsError("exists")
+    service.get_container_client.return_value.exists.return_value = True
 
-    _run_with_service(tmp_path, data_dir, service)
+    retry_recorder = MagicMock()
+    with patch(
+        f"{TASK}.retry_safety.RetrySafetyRecorder.from_env", return_value=retry_recorder
+    ):
+        _run_with_service(tmp_path, data_dir, service)
 
     blobs = _uploaded_blobs(service)
     assert any(blob.endswith("mod1.ko") for blob in blobs)
+    service.create_container.assert_not_called()
+    assert retry_recorder.mark_unsafe_operation_started.call_count == len(blobs)
+    assert retry_recorder.mark_unsafe_operation_completed.call_count == len(blobs)
 
 
 def test_run_multi_arch_uploads_summaries(tmp_path: Path) -> None:

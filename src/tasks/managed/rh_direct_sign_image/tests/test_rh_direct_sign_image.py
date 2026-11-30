@@ -917,8 +917,14 @@ def test_get_submit_config_builds_from_configmap_and_args() -> None:
 
 def test_get_submit_config_uses_intention_from_data_file() -> None:
     """get_submit_config reads intention from data_file."""
-    cfg = get_submit_config(_FULL_CONFIGMAP, _make_submit_args(), {"intention": "release"})
+    with patch(f"{TASK}.retry_safety.RetrySafetyRecorder.from_env") as from_env:
+        cfg = get_submit_config(
+            _FULL_CONFIGMAP,
+            _make_submit_args(),
+            {"intention": "release"},
+        )
     assert cfg.intention == "release"
+    from_env.assert_called_once_with()
 
 
 def test_get_submit_config_defaults_intention_to_unknown() -> None:
@@ -940,6 +946,8 @@ def test_get_submit_config_raises_on_missing_configmap_key() -> None:
 def test_submit_batch_calls_create_with_expected_params(tmp_path: Path) -> None:
     """submit_batch passes correct params and labels to create_internal_request."""
     cfg = get_submit_config(_FULL_CONFIGMAP, _make_submit_args(), {})
+    retry_recorder = MagicMock()
+    object.__setattr__(cfg, "retry_safety_recorder", retry_recorder)
     batch_file = tmp_path / "batch_0000.txt"
     batch_file.write_text("base64content==")
 
@@ -975,6 +983,8 @@ def test_submit_batch_calls_create_with_expected_params(tmp_path: Path) -> None:
     assert call_kwargs.kwargs["task_timeout"] == "0h25m0s"
     assert call_kwargs.kwargs["service_account"] == "signing-pipeline-sa"
     assert call_kwargs.kwargs["cleanup"] is False
+    retry_recorder.mark_unsafe_operation_started.assert_called_once()
+    retry_recorder.mark_unsafe_operation_completed.assert_called_once()
 
 
 def test_submit_batch_omits_pipeline_image_when_empty(tmp_path: Path) -> None:

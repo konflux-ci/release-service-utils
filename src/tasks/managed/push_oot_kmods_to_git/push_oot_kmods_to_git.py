@@ -12,6 +12,7 @@ from release_service_utils.helpers import (
     authentication,
     file,
     oot_kmods,
+    retry_safety,
     subprocess_cmd,
     tekton,
 )
@@ -170,6 +171,7 @@ def run(
     git_token_mount: Path,
 ) -> None:
     """Extract signed kmods if needed and push them to a vendor git repo."""
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     signed_kmods = file.resolve_path_under_base(data_dir, signed_kmods_path)
     signed_kmods.mkdir(parents=True, exist_ok=True)
     oot_kmods.extract_signed_kmods_archive(data_dir, signed_kmods)
@@ -222,6 +224,10 @@ def run(
 
     max_attempts = _max_push_attempts(targets, summary_dir)
     logger.info("Using BATCH_SIZE=%d for push retry attempts", max_attempts)
+    retry_safety_recorder.mark_unsafe_operation_started(
+        "Started pushing out-of-tree kernel module artifacts to the vendor Git repository.",
+        details={"repository": git_repo_url, "branch": git_branch},
+    )
     git.push(
         repo_dir,
         git_branch,
@@ -229,6 +235,10 @@ def run(
         set_upstream=True,
         retries=max(max_attempts - 1, 0),
         rebase_branch=git_branch,
+    )
+    retry_safety_recorder.mark_unsafe_operation_completed(
+        "Pushed out-of-tree kernel module artifacts to the vendor Git repository.",
+        details={"repository": git_repo_url, "branch": git_branch},
     )
     logger.info(
         "Successfully pushed artifacts for %d architecture(s) to Git.",

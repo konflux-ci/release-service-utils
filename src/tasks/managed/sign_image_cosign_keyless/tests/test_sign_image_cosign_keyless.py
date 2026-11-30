@@ -53,6 +53,19 @@ COMPONENT = {
 }
 
 
+def _config_with_retry_recorder(retry_recorder: MagicMock) -> KeylessConfig:
+    """Return CONFIG with an injected retry-safety recorder."""
+    return KeylessConfig(
+        oidc_issuer=CONFIG.oidc_issuer,
+        fulcio_url=CONFIG.fulcio_url,
+        rekor_url=CONFIG.rekor_url,
+        tuf_url=CONFIG.tuf_url,
+        oidc_token_path=CONFIG.oidc_token_path,
+        certificate_identity=CONFIG.certificate_identity,
+        retry_safety_recorder=retry_recorder,
+    )
+
+
 def _jwt_token(namespace: str, sa_name: str) -> str:
     """Return a JWT whose payload carries Kubernetes SA claims."""
     header = base64.urlsafe_b64encode(b'{"alg":"none"}').rstrip(b"=").decode()
@@ -442,14 +455,17 @@ def test_sign_item_skips_when_already_signed(
 ) -> None:
     """Do not call cosign sign when a signature is already present."""
     mock_run_cmd.return_value = MagicMock(stdout='{"auths":{}}')
+    retry_recorder = MagicMock()
 
     sign_item(
         SignItem("quay.io/pending/repo:t1", "quay.io/pending/repo", "sha256:abc"),
-        CONFIG,
+        _config_with_retry_recorder(retry_recorder),
         retries=3,
     )
 
     mock_cosign.assert_not_called()
+    retry_recorder.mark_unsafe_operation_started.assert_not_called()
+    retry_recorder.mark_unsafe_operation_completed.assert_not_called()
 
 
 @patch(f"{TASK}.run_cosign_with_retry")
@@ -463,10 +479,11 @@ def test_sign_item_calls_cosign_when_not_signed(
     """Call cosign sign with keyless flags when the image is unsigned."""
     mock_run_cmd.return_value = MagicMock(stdout='{"auths":{}}')
     mock_cosign.return_value = MagicMock(returncode=0, stdout="", stderr="")
+    retry_recorder = MagicMock()
 
     sign_item(
         SignItem("quay.io/pending/repo:t1", "quay.io/pending/repo", "sha256:abc"),
-        CONFIG,
+        _config_with_retry_recorder(retry_recorder),
         retries=3,
     )
 
@@ -484,6 +501,8 @@ def test_sign_item_calls_cosign_when_not_signed(
     assert "--sign-container-identity" in sign_args
     assert "quay.io/pending/repo:t1" in sign_args
     assert "quay.io/pending/repo@sha256:abc" in sign_args
+    retry_recorder.mark_unsafe_operation_started.assert_called_once()
+    retry_recorder.mark_unsafe_operation_completed.assert_called_once()
 
 
 @patch(f"{TASK}.run_cosign_with_retry")

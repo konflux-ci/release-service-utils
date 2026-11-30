@@ -7,7 +7,14 @@ import json
 from pathlib import Path
 from typing import Any
 
-from release_service_utils.helpers import cosign, file, image_ref, pulp_client, tekton
+from release_service_utils.helpers import (
+    cosign,
+    file,
+    image_ref,
+    pulp_client,
+    retry_safety,
+    tekton,
+)
 from release_service_utils.helpers.logger import logger
 from release_service_utils.helpers.pulp_client import PulpDigestStatus
 
@@ -41,6 +48,7 @@ def _upload_artifact(
     local_file: Path,
     label: str,
     component_name: str,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
 ) -> None:
     """Upload *local_file* unless Pulp already has a matching checksum."""
     status = pulp_client.check_file_content(config_file, domain, relative_path, local_file)
@@ -53,12 +61,20 @@ def _upload_artifact(
         return
     if status is PulpDigestStatus.NOT_FOUND:
         logger.info("Uploading %s to Pulp: %s", label, relative_path)
+        retry_safety_recorder.mark_unsafe_operation_started(
+            f"Started uploading {label.lower()} metadata to Pulp.",
+            details={"component_name": component_name, "path": relative_path},
+        )
         pulp_client.upload_file_content(
             config_file,
             domain,
             local_file,
             relative_path,
             METADATA_REPO_NAME,
+        )
+        retry_safety_recorder.mark_unsafe_operation_completed(
+            f"Uploaded {label.lower()} metadata to Pulp.",
+            details={"component_name": component_name, "path": relative_path},
         )
         logger.info("%s uploaded successfully for %s", label, component_name)
         return
@@ -71,6 +87,7 @@ def _process_component(
     config_file: Path,
     domain: str,
     sbom_dir: Path,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
 ) -> bool:
     """Download and upload SBOM/attestation for *component*.
 
@@ -110,6 +127,7 @@ def _process_component(
         local_file=sbom_local_file,
         label="SBOM",
         component_name=component_name,
+        retry_safety_recorder=retry_safety_recorder,
     )
     _upload_artifact(
         config_file=config_file,
@@ -118,6 +136,7 @@ def _process_component(
         local_file=att_local_file,
         label="Attestation",
         component_name=component_name,
+        retry_safety_recorder=retry_safety_recorder,
     )
 
     sbom_snapshot_path = f"{METADATA_REPO_NAME}/{sbom_relative_path}"
@@ -146,6 +165,7 @@ def run(
     if not secret_bytes.strip():
         raise RuntimeError(f"Missing cli.toml in secret {pulp_config_file}")
 
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     writable_config = file.make_tempfile_path("pulp-cli-", secret_bytes)
     try:
         pulp_client.ensure_file_repo_exists(writable_config, pulp_domain, METADATA_REPO_NAME)
@@ -171,6 +191,7 @@ def run(
                 config_file=writable_config,
                 domain=pulp_domain,
                 sbom_dir=sbom_dir,
+                retry_safety_recorder=retry_safety_recorder,
             ):
                 updated = True
 
