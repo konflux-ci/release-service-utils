@@ -9,7 +9,13 @@ from typing import Any
 import boto3
 from botocore.config import Config
 
-from release_service_utils.helpers import authentication, file, oot_kmods, tekton
+from release_service_utils.helpers import (
+    authentication,
+    file,
+    oot_kmods,
+    retry_safety,
+    tekton,
+)
 from release_service_utils.helpers.logger import logger
 
 DEFAULT_S3_CREDENTIALS_MOUNT = Path("/var/secrets/s3")
@@ -36,13 +42,32 @@ def _s3_client(endpoint: str, access_key: str, secret_key: str) -> Any:
     )
 
 
-def _upload_file(client: Any, local: Path, bucket: str, key: str) -> None:
+def _upload_file(
+    client: Any,
+    local: Path,
+    bucket: str,
+    key: str,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
+) -> None:
     """Upload *local* to ``s3://bucket/key``."""
     logger.info("Uploading %s to s3://%s/%s", local, bucket, key)
+    retry_safety_recorder.mark_unsafe_operation_started(
+        "Started uploading out-of-tree kernel module artifacts to S3.",
+        details={"bucket": bucket, "key": key},
+    )
     client.upload_file(str(local), bucket, key)
+    retry_safety_recorder.mark_unsafe_operation_completed(
+        "Uploaded out-of-tree kernel module artifacts to S3.",
+        details={"bucket": bucket, "key": key},
+    )
 
 
-def _upload_arch(client: Any, arch_dir: Path, bucket: str) -> None:
+def _upload_arch(
+    client: Any,
+    arch_dir: Path,
+    bucket: str,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
+) -> None:
     """Upload ``.ko`` files, checksums, and envfile for one architecture."""
     env = oot_kmods.load_kmod_envfile(arch_dir / oot_kmods.ENVFILE_NAME)
     original_kernel = env["KERNEL_VERSION"]
@@ -68,16 +93,34 @@ def _upload_arch(client: Any, arch_dir: Path, bucket: str) -> None:
     )
     for ko_file in ko_files:
         relative = ko_file.relative_to(arch_dir).as_posix()
-        _upload_file(client, ko_file, bucket, prefix + relative)
+        _upload_file(
+            client,
+            ko_file,
+            bucket,
+            prefix + relative,
+            retry_safety_recorder,
+        )
 
     checksum = arch_dir / oot_kmods.checksum_filename(arch_dir.name)
     if checksum.is_file():
         logger.info("Uploading architecture-specific checksums for %s", arch_dir.name)
-        _upload_file(client, checksum, bucket, prefix + checksum.name)
+        _upload_file(
+            client,
+            checksum,
+            bucket,
+            prefix + checksum.name,
+            retry_safety_recorder,
+        )
 
     envfile = arch_dir / oot_kmods.ENVFILE_NAME
     logger.info("Uploading envfile for %s", arch_dir.name)
-    _upload_file(client, envfile, bucket, prefix + oot_kmods.ENVFILE_NAME)
+    _upload_file(
+        client,
+        envfile,
+        bucket,
+        prefix + oot_kmods.ENVFILE_NAME,
+        retry_safety_recorder,
+    )
 
 
 def _upload_multi_arch_summaries(
@@ -85,6 +128,7 @@ def _upload_multi_arch_summaries(
     signed_kmods: Path,
     arch_dirs: list[Path],
     bucket: str,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
 ) -> None:
     """Upload multi-arch signing and extraction summaries when present."""
     signing = signed_kmods / oot_kmods.SIGNING_SUMMARY_FILE
@@ -100,12 +144,24 @@ def _upload_multi_arch_summaries(
         oot_kmods.MULTI_ARCH_SUFFIX,
     )
     logger.info("Uploading multi-architecture summary to s3://%s/%s", bucket, prefix)
-    _upload_file(client, signing, bucket, prefix + oot_kmods.SIGNING_SUMMARY_FILE)
+    _upload_file(
+        client,
+        signing,
+        bucket,
+        prefix + oot_kmods.SIGNING_SUMMARY_FILE,
+        retry_safety_recorder,
+    )
 
     extraction = signed_kmods / oot_kmods.EXTRACTION_SUMMARY_FILE
     if extraction.is_file():
         logger.info("Uploading extraction_summary.txt to S3")
-        _upload_file(client, extraction, bucket, prefix + oot_kmods.EXTRACTION_SUMMARY_FILE)
+        _upload_file(
+            client,
+            extraction,
+            bucket,
+            prefix + oot_kmods.EXTRACTION_SUMMARY_FILE,
+            retry_safety_recorder,
+        )
 
 
 def run(
@@ -116,6 +172,7 @@ def run(
     creds_mount: Path,
 ) -> None:
     """Extract signed kmods if needed and upload them to S3."""
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     signed_kmods = file.resolve_path_under_base(data_dir, signed_kmods_path)
     oot_kmods.extract_signed_kmods_archive(data_dir, signed_kmods)
     arch_dirs = oot_kmods.arch_directories(signed_kmods)
@@ -129,11 +186,17 @@ def run(
     client = _s3_client(s3_endpoint, access_key, secret_key)
 
     if len(arch_dirs) > 1:
-        _upload_multi_arch_summaries(client, signed_kmods, arch_dirs, s3_bucket)
+        _upload_multi_arch_summaries(
+            client,
+            signed_kmods,
+            arch_dirs,
+            s3_bucket,
+            retry_safety_recorder,
+        )
 
     for arch_dir in arch_dirs:
         logger.info("Processing S3 upload for architecture: %s", arch_dir.name)
-        _upload_arch(client, arch_dir, s3_bucket)
+        _upload_arch(client, arch_dir, s3_bucket, retry_safety_recorder)
 
     logger.info("S3 upload complete for %d architecture(s).", len(arch_dirs))
 

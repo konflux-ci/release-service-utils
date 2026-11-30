@@ -11,13 +11,14 @@ import re
 import shutil
 import stat
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from release_service_utils.helpers import file as file_helper
 from release_service_utils.helpers import oci_auth
 from release_service_utils.helpers import oras_utils
+from release_service_utils.helpers import retry_safety
 from release_service_utils.helpers import tekton
 from release_service_utils.helpers.authentication import kinit_with_retry
 from release_service_utils.helpers.logger import logger
@@ -43,6 +44,9 @@ class KojiConfig:
     rpm_download_dir: Path
     kinit_retries: int
     koji_config_source: Path | None = None
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder = field(
+        default_factory=retry_safety.RetrySafetyRecorder.disabled
+    )
 
 
 @dataclass(frozen=True)
@@ -636,6 +640,10 @@ def process_component(
                 logger.info("Import rpm %s with tags %s", package_nvr, applied_tags)
 
                 # Reserve build ID and import
+                config.retry_safety_recorder.mark_unsafe_operation_started(
+                    "Started importing an RPM build into Koji.",
+                    details={"package_nvr": package_nvr},
+                )
                 build_id, token = init_koji_build(
                     push_opts.koji_profile,
                     build_name,
@@ -652,11 +660,23 @@ def process_component(
                     rpm_dir / "cg_import.json",
                     draft,
                 )
+                config.retry_safety_recorder.mark_unsafe_operation_completed(
+                    "Imported an RPM build into Koji.",
+                    details={"package_nvr": package_nvr, "build_id": build_id},
+                )
 
             # Tag the build
             for tag in applied_tags:
+                config.retry_safety_recorder.mark_unsafe_operation_started(
+                    "Started tagging an RPM build in Koji.",
+                    details={"package_nvr": package_nvr, "build_id": build_id, "tag": tag},
+                )
                 ensure_package_in_tag(push_opts.koji_profile, tag, build_name, user_name)
                 tag_build(push_opts.koji_profile, tag, build_id)
+                config.retry_safety_recorder.mark_unsafe_operation_completed(
+                    "Tagged an RPM build in Koji.",
+                    details={"package_nvr": package_nvr, "build_id": build_id, "tag": tag},
+                )
         finally:
             if changed_dir:
                 os.chdir(original_cwd)
@@ -746,6 +766,7 @@ def main() -> int:
             if os.environ.get("KOJI_CONFIG_SOURCE")
             else None
         ),
+        retry_safety_recorder=retry_safety.RetrySafetyRecorder.from_env(),
     )
 
     run(config)

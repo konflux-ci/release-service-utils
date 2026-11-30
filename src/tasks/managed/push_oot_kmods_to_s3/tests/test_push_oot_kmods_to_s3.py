@@ -84,7 +84,13 @@ def test_run_single_arch_uploads(tmp_path: Path) -> None:
     creds = _creds(tmp_path)
     client = MagicMock()
 
-    with patch(f"{TASK}.boto3.client", return_value=client) as mock_client:
+    retry_recorder = MagicMock()
+    with (
+        patch(f"{TASK}.boto3.client", return_value=client) as mock_client,
+        patch(
+            f"{TASK}.retry_safety.RetrySafetyRecorder.from_env", return_value=retry_recorder
+        ),
+    ):
         run(
             data_dir=data_dir,
             signed_kmods_path="signed-kmods",
@@ -112,6 +118,8 @@ def test_run_single_arch_uploads(tmp_path: Path) -> None:
     assert all("6.5.0-s3.x86_64" not in key for key in keys)
     for call in client.upload_file.call_args_list:
         assert call.args[1] == "mock-bucket"
+    assert retry_recorder.mark_unsafe_operation_started.call_count == len(keys)
+    assert retry_recorder.mark_unsafe_operation_completed.call_count == len(keys)
 
 
 def test_run_extracts_tarball_before_upload(tmp_path: Path) -> None:

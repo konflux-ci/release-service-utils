@@ -10,7 +10,13 @@ from azure.core.exceptions import ResourceExistsError
 from azure.identity import ClientSecretCredential
 from azure.storage.blob import BlobServiceClient
 
-from release_service_utils.helpers import authentication, file, oot_kmods, tekton
+from release_service_utils.helpers import (
+    authentication,
+    file,
+    oot_kmods,
+    retry_safety,
+    tekton,
+)
 from release_service_utils.helpers.logger import logger
 
 DEFAULT_AZURE_SP_MOUNT = Path("/var/secrets/azure-sp")
@@ -36,23 +42,61 @@ def _blob_service(
     )
 
 
-def _ensure_container(service: Any, container: str) -> None:
+def _ensure_container(
+    service: Any,
+    container: str,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
+) -> None:
     """Create *container* when it does not already exist."""
+    if service.get_container_client(container).exists() is True:
+        logger.info("Container %s already exists", container)
+        return
+
+    retry_safety_recorder.mark_unsafe_operation_started(
+        "Started creating Azure Blob Storage container.",
+        details={"container": container},
+    )
     try:
         service.create_container(container)
     except ResourceExistsError:
         logger.info("Container %s already exists", container)
+        return
+
+    retry_safety_recorder.mark_unsafe_operation_completed(
+        "Created Azure Blob Storage container.",
+        details={"container": container},
+    )
 
 
-def _upload_file(service: Any, local: Path, container: str, blob_name: str) -> None:
+def _upload_file(
+    service: Any,
+    local: Path,
+    container: str,
+    blob_name: str,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
+) -> None:
     """Upload *local* to *container* as *blob_name*, overwriting if present."""
     logger.info("Uploading %s to %s/%s", local, container, blob_name)
     blob = service.get_blob_client(container=container, blob=blob_name)
+    retry_safety_recorder.mark_unsafe_operation_started(
+        "Started uploading out-of-tree kernel module artifacts to Azure Blob Storage.",
+        details={"container": container, "blob_name": blob_name},
+    )
     with local.open("rb") as handle:
         blob.upload_blob(handle, overwrite=True)
+    retry_safety_recorder.mark_unsafe_operation_completed(
+        "Uploaded out-of-tree kernel module artifacts to Azure Blob Storage.",
+        details={"container": container, "blob_name": blob_name},
+    )
 
 
-def _upload_arch(service: Any, arch_dir: Path, account: str, container: str) -> None:
+def _upload_arch(
+    service: Any,
+    arch_dir: Path,
+    account: str,
+    container: str,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
+) -> None:
     """Upload ``.ko`` files, checksums, and envfile for one architecture."""
     env = oot_kmods.load_kmod_envfile(arch_dir / oot_kmods.ENVFILE_NAME)
     original_kernel = env["KERNEL_VERSION"]
@@ -80,16 +124,34 @@ def _upload_arch(service: Any, arch_dir: Path, account: str, container: str) -> 
     )
     for ko_file in ko_files:
         relative = ko_file.relative_to(arch_dir).as_posix()
-        _upload_file(service, ko_file, container, prefix + relative)
+        _upload_file(
+            service,
+            ko_file,
+            container,
+            prefix + relative,
+            retry_safety_recorder,
+        )
 
     checksum = arch_dir / f"signed_kmods_checksums_{arch_dir.name}.txt"
     if checksum.is_file():
         logger.info("Uploading architecture-specific checksums for %s", arch_dir.name)
-        _upload_file(service, checksum, container, prefix + checksum.name)
+        _upload_file(
+            service,
+            checksum,
+            container,
+            prefix + checksum.name,
+            retry_safety_recorder,
+        )
 
     envfile = arch_dir / oot_kmods.ENVFILE_NAME
     logger.info("Uploading envfile for %s", arch_dir.name)
-    _upload_file(service, envfile, container, prefix + oot_kmods.ENVFILE_NAME)
+    _upload_file(
+        service,
+        envfile,
+        container,
+        prefix + oot_kmods.ENVFILE_NAME,
+        retry_safety_recorder,
+    )
 
 
 def _upload_multi_arch_summaries(
@@ -98,6 +160,7 @@ def _upload_multi_arch_summaries(
     arch_dirs: list[Path],
     account: str,
     container: str,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
 ) -> None:
     """Upload multi-arch signing and extraction summaries when present."""
     signing = signed_kmods / _SIGNING_SUMMARY
@@ -118,12 +181,24 @@ def _upload_multi_arch_summaries(
         container,
         prefix,
     )
-    _upload_file(service, signing, container, prefix + _SIGNING_SUMMARY)
+    _upload_file(
+        service,
+        signing,
+        container,
+        prefix + _SIGNING_SUMMARY,
+        retry_safety_recorder,
+    )
 
     extraction = signed_kmods / _EXTRACTION_SUMMARY
     if extraction.is_file():
         logger.info("Uploading extraction_summary.txt to Azure")
-        _upload_file(service, extraction, container, prefix + _EXTRACTION_SUMMARY)
+        _upload_file(
+            service,
+            extraction,
+            container,
+            prefix + _EXTRACTION_SUMMARY,
+            retry_safety_recorder,
+        )
 
 
 def run(
@@ -134,6 +209,7 @@ def run(
     creds_mount: Path,
 ) -> None:
     """Extract signed kmods if needed and upload them to Azure Blob Storage."""
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     signed_kmods = file.resolve_path_under_base(data_dir, signed_kmods_path)
     oot_kmods.extract_signed_kmods_archive(data_dir, signed_kmods)
     arch_dirs = oot_kmods.arch_directories(signed_kmods)
@@ -151,7 +227,7 @@ def run(
         client_id,
         client_secret,
     )
-    _ensure_container(service, azure_container)
+    _ensure_container(service, azure_container, retry_safety_recorder)
 
     if len(arch_dirs) > 1:
         _upload_multi_arch_summaries(
@@ -160,11 +236,18 @@ def run(
             arch_dirs,
             azure_storage_account,
             azure_container,
+            retry_safety_recorder,
         )
 
     for arch_dir in arch_dirs:
         logger.info("Processing Azure upload for architecture: %s", arch_dir.name)
-        _upload_arch(service, arch_dir, azure_storage_account, azure_container)
+        _upload_arch(
+            service,
+            arch_dir,
+            azure_storage_account,
+            azure_container,
+            retry_safety_recorder,
+        )
 
     logger.info("Azure upload complete for %d architecture(s).", len(arch_dirs))
 

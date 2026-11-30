@@ -11,7 +11,7 @@ import re
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +22,7 @@ from release_service_utils.helpers.internal_request import (
 )
 from release_service_utils.helpers.kubectl import get_configmap
 from release_service_utils.helpers.logger import logger as LOGGER
-from release_service_utils.helpers import oci_auth
+from release_service_utils.helpers import oci_auth, retry_safety
 from release_service_utils.helpers.oras_utils import oras_resolve
 from release_service_utils.helpers.subprocess_cmd import run_cmd
 
@@ -84,6 +84,9 @@ class SubmitConfig:
     concurrent_limit: int
     intention: str
     pipeline_image: str = ""
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder = field(
+        default_factory=retry_safety.RetrySafetyRecorder.disabled
+    )
 
 
 def validate_file(arg: str) -> Path:
@@ -660,6 +663,7 @@ def get_submit_config(
         pipelinerun_uid=args.pipelinerun_uid,
         concurrent_limit=args.concurrent_limit,
         intention=data_file.get("intention", "unknown"),
+        retry_safety_recorder=retry_safety.RetrySafetyRecorder.from_env(),
     )
 
 
@@ -701,6 +705,10 @@ def submit_batch(batch_file: Path, config: SubmitConfig) -> None:
     LOGGER.debug("Submitting batch '%s' for pipeline '%s'", batch_file, config.pipeline)
     start = time.monotonic()
     try:
+        config.retry_safety_recorder.mark_unsafe_operation_started(
+            "Started submitting container-signing requests.",
+            details={"batch_file": str(batch_file), "pipeline": config.pipeline},
+        )
         ir_name = create_internal_request(
             config.pipeline,
             params=params,
@@ -711,6 +719,10 @@ def submit_batch(batch_file: Path, config: SubmitConfig) -> None:
             pipeline_timeout=config.pipeline_timeout,
             task_timeout=config.task_timeout,
             cleanup=False,
+        )
+        config.retry_safety_recorder.mark_unsafe_operation_completed(
+            "Submitted container-signing requests.",
+            details={"batch_file": str(batch_file), "pipeline": config.pipeline},
         )
     except InternalRequestWaitError as exc:
         duration = time.monotonic() - start

@@ -627,10 +627,18 @@ def test_run_marketplacesvm_push_with_pre_push(
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     _patch_run_cmd(monkeypatch, fake_run_cmd)
-    m.run_marketplacesvm_push(tmp_path, starmap, pre_push=True)
+    retry_recorder = mock.MagicMock()
+    m.run_marketplacesvm_push(
+        tmp_path,
+        starmap,
+        pre_push=True,
+        retry_safety_recorder=retry_recorder,
+    )
     assert calls[0][:3] == ["marketplacesvm_push_wrapper", "--debug", "--nochannel"]
     assert "--source" in calls[0]
     assert "--starmap-file" in calls[0]
+    retry_recorder.mark_unsafe_operation_started.assert_called_once()
+    retry_recorder.mark_unsafe_operation_completed.assert_called_once()
 
 
 def test_run_marketplacesvm_push_without_pre_push(
@@ -646,7 +654,12 @@ def test_run_marketplacesvm_push_without_pre_push(
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     _patch_run_cmd(monkeypatch, fake_run_cmd)
-    m.run_marketplacesvm_push(tmp_path, starmap, pre_push=False)
+    m.run_marketplacesvm_push(
+        tmp_path,
+        starmap,
+        pre_push=False,
+        retry_safety_recorder=mock.MagicMock(),
+    )
     assert "--nochannel" not in calls[0]
 
 
@@ -665,7 +678,12 @@ def test_run_marketplacesvm_push_logs_and_reraises_on_failure(
     _patch_run_cmd(monkeypatch, failing_run_cmd)
     with caplog.at_level(logging.ERROR, logger="release"):
         with pytest.raises(subprocess.CalledProcessError):
-            m.run_marketplacesvm_push(tmp_path, starmap, pre_push=False)
+            m.run_marketplacesvm_push(
+                tmp_path,
+                starmap,
+                pre_push=False,
+                retry_safety_recorder=mock.MagicMock(),
+            )
     assert "wrapper stdout" in caplog.text
     assert "wrapper stderr" in caplog.text
 

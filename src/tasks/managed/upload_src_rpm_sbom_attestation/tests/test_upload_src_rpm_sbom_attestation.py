@@ -112,7 +112,11 @@ def test_run_uploads_and_updates_src_rpm_only(
     tmp_path: Path, sbom_dir: Path, mock_cosign: MagicMock
 ) -> None:
     """Upload missing artifacts and set paths only on source RPM entries."""
+    retry_recorder = MagicMock()
     with (
+        patch(
+            f"{TASK}.retry_safety.RetrySafetyRecorder.from_env", return_value=retry_recorder
+        ),
         patch(f"{TASK}.pulp_client.ensure_file_repo_exists") as ensure,
         patch(
             f"{TASK}.pulp_client.check_file_content",
@@ -143,13 +147,19 @@ def test_run_uploads_and_updates_src_rpm_only(
     assert "sbomPath" not in binary
     assert "attestationPath" not in binary
     assert sbom_dir.is_dir()
+    assert retry_recorder.mark_unsafe_operation_started.call_count == 2
+    assert retry_recorder.mark_unsafe_operation_completed.call_count == 2
 
 
 def test_run_skips_upload_when_checksum_matches(
     tmp_path: Path, sbom_dir: Path, mock_cosign: MagicMock
 ) -> None:
     """Skip Pulp upload when remote checksums already match."""
+    retry_recorder = MagicMock()
     with (
+        patch(
+            f"{TASK}.retry_safety.RetrySafetyRecorder.from_env", return_value=retry_recorder
+        ),
         patch(f"{TASK}.pulp_client.ensure_file_repo_exists"),
         patch(
             f"{TASK}.pulp_client.check_file_content",
@@ -164,6 +174,8 @@ def test_run_skips_upload_when_checksum_matches(
     src = updated["components"][0]["rpmsToPublish"][0]
     assert src["sbomPath"] == "metadata/sboms/test/sha256-12345.sbom"
     assert src["attestationPath"] == "metadata/attestations/test/sha256-12345.att"
+    retry_recorder.mark_unsafe_operation_started.assert_not_called()
+    retry_recorder.mark_unsafe_operation_completed.assert_not_called()
 
 
 def test_run_checksum_mismatch_raises(

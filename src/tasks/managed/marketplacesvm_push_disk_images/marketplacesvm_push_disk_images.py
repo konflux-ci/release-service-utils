@@ -28,6 +28,7 @@ from typing import Any
 
 from release_service_utils.helpers import memory_throttle
 from release_service_utils.helpers import oras_utils
+from release_service_utils.helpers import retry_safety
 from release_service_utils.helpers import subprocess_cmd
 import yaml
 from release_service_utils.helpers.file import load_json_dict
@@ -359,6 +360,7 @@ def run_marketplacesvm_push(
     starmap_file: Path,
     *,
     pre_push: bool,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
     env: Mapping[str, str] | None = None,
 ) -> None:
     """Invoke ``marketplacesvm_push_wrapper`` against the staged content."""
@@ -369,11 +371,19 @@ def run_marketplacesvm_push(
     if pre_push:
         cmd.append("--nochannel")
     cmd.extend(["--source", str(base_dir), "--starmap-file", str(starmap_file)])
+    retry_safety_recorder.mark_unsafe_operation_started(
+        "Started pushing marketplace VM disk images.",
+        details={"starmap_file": str(starmap_file)},
+    )
     try:
         subprocess_cmd.run_cmd(cmd, cwd=base_dir, env=env, check=True)
     except subprocess.CalledProcessError as exc:
         log_command_failure(exc)
         raise
+    retry_safety_recorder.mark_unsafe_operation_completed(
+        "Pushed marketplace VM disk images.",
+        details={"starmap_file": str(starmap_file)},
+    )
 
 
 def copy_artifacts(base_dir: Path, data_dir: Path) -> None:
@@ -393,6 +403,7 @@ def run(
     workdir: Path,
 ) -> int:
     """Execute the full marketplacesvm disk-image push workflow."""
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     credential_files = validate_credentials(secrets_dir)
     set_cloud_credentials(credential_files)
 
@@ -425,6 +436,7 @@ def run(
             base_dir,
             starmap_file,
             pre_push=pre_push,
+            retry_safety_recorder=retry_safety_recorder,
         )
         copy_artifacts(base_dir, data_dir)
 

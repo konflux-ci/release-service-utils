@@ -11,11 +11,11 @@ import shlex
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from release_service_utils.helpers import file, skopeo
+from release_service_utils.helpers import file, retry_safety, skopeo
 from release_service_utils.helpers.internal_request import (
     InternalRequestWaitError,
     PIPELINERUN_UID_LABEL,
@@ -59,6 +59,9 @@ class SubmitConfig:
     oras_options: str
     sign_method: str
     ta_dockerconfig_secret: str
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder = field(
+        default_factory=retry_safety.RetrySafetyRecorder.disabled
+    )
 
 
 def setup_argparser() -> argparse.ArgumentParser:
@@ -178,6 +181,7 @@ def prepare_component(
     container_image: str,
     oci_storage: str,
     oras_extra_args: list[str] | None,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
 ) -> str:
     """Pull, extract, and push a TA for one component."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -197,12 +201,20 @@ def prepare_component(
         )
 
         tag = f"{oci_storage}:{component_name}"
+        retry_safety_recorder.mark_unsafe_operation_started(
+            "Started pushing trusted artifact content to OCI storage.",
+            details={"component_name": component_name, "target": tag},
+        )
         digest = oras_push(
             tag,
             extract_dir,
             ".",
             component_name,
             extra_args=oras_extra_args,
+        )
+        retry_safety_recorder.mark_unsafe_operation_completed(
+            "Pushed trusted artifact content to OCI storage.",
+            details={"component_name": component_name, "target": tag},
         )
         ta_uri = f"oci://{oci_storage}@{digest}"
         logger.info("Pushed TA for '%s': %s", component_name, ta_uri)
@@ -214,6 +226,7 @@ def prepare_all_components(
     oci_storage: str,
     oras_extra_args: list[str] | None,
     concurrent_limit: int,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
 ) -> dict[str, str]:
     """Prepare TAs for all components concurrently."""
     logger.info(
@@ -232,6 +245,7 @@ def prepare_all_components(
                 comp["containerImage"],
                 oci_storage,
                 oras_extra_args,
+                retry_safety_recorder,
             ): comp.get("name", "unknown")
             for comp in components
         }
@@ -282,6 +296,10 @@ def submit_signing_request(
 
     start = time.monotonic()
     try:
+        config.retry_safety_recorder.mark_unsafe_operation_started(
+            "Started submitting artifact-signing request.",
+            details={"component_name": component_name, "signing_key": signing_key},
+        )
         ir_name = create_internal_request(
             config.pipeline,
             params=params,
@@ -290,6 +308,10 @@ def submit_signing_request(
             timeout=int(config.request_timeout),
             service_account=config.service_account,
             cleanup=False,
+        )
+        config.retry_safety_recorder.mark_unsafe_operation_completed(
+            "Submitted artifact-signing request.",
+            details={"component_name": component_name, "signing_key": signing_key},
         )
     except InternalRequestWaitError as exc:
         duration = time.monotonic() - start
@@ -386,6 +408,7 @@ def main() -> None:
         oras_options=args.oras_options,
         sign_method=args.sign_method,
         ta_dockerconfig_secret=args.ta_dockerconfig_secret,
+        retry_safety_recorder=retry_safety.RetrySafetyRecorder.from_env(),
     )
 
     components = snapshot.get("components", [])
@@ -403,6 +426,7 @@ def main() -> None:
         config.oci_storage,
         oras_extra_args,
         config.concurrent_limit,
+        config.retry_safety_recorder,
     )
 
     submit_all_signing_requests(prepared, signing_keys, config)

@@ -65,7 +65,10 @@ def _data(
 
 
 def _config(
-    tmp_path: Path, snapshot: Path | None = None, data: Path | None = None
+    tmp_path: Path,
+    snapshot: Path | None = None,
+    data: Path | None = None,
+    retry_safety_recorder: MagicMock | None = None,
 ) -> task.KojiConfig:
     """Build a KojiConfig for tests."""
     secret_mount = tmp_path / "secret"
@@ -83,6 +86,11 @@ def _config(
         data_dir=data_dir,
         rpm_download_dir=rpm_dir,
         kinit_retries=3,
+        retry_safety_recorder=(
+            retry_safety_recorder
+            if retry_safety_recorder is not None
+            else task.retry_safety.RetrySafetyRecorder.disabled()
+        ),
     )
 
 
@@ -1099,7 +1107,8 @@ class TestProcessComponent:
             koji_import_draft=False,
             release_components=["test-comp"],
         )
-        config = _config(tmp_path)
+        retry_recorder = MagicMock()
+        config = _config(tmp_path, retry_safety_recorder=retry_recorder)
 
         cg_import_data = {
             "build": {"name": "my-package", "version": "2.0", "release": "3.el9"}
@@ -1125,6 +1134,8 @@ class TestProcessComponent:
             mock_init.assert_called_once_with(
                 "koji", "my-package", "2.0", "3.el9", None, False
             )
+            assert retry_recorder.mark_unsafe_operation_started.call_count == 2
+            assert retry_recorder.mark_unsafe_operation_completed.call_count == 2
 
     def test_non_draft_reuses_existing_build(self, tmp_path: Path) -> None:
         """Non-draft import skips import and reuses existing build for tagging."""
@@ -1137,7 +1148,8 @@ class TestProcessComponent:
             koji_import_draft=False,
             release_components=["test-comp"],
         )
-        config = _config(tmp_path)
+        retry_recorder = MagicMock()
+        config = _config(tmp_path, retry_safety_recorder=retry_recorder)
 
         cg_import_data = {"build": {"name": "pkg", "version": "1.0", "release": "1"}}
         existing_build = {"id": 999, "nvr": "pkg-1.0-1"}
@@ -1163,6 +1175,8 @@ class TestProcessComponent:
             assert mock_tag.call_count == 2  # dest tag + extra-tag
             tag_calls = [call[0] for call in mock_tag.call_args_list]
             assert all(call[2] == 999 for call in tag_calls)  # build_id=999
+            assert retry_recorder.mark_unsafe_operation_started.call_count == 2
+            assert retry_recorder.mark_unsafe_operation_completed.call_count == 2
 
     @pytest.mark.parametrize(
         ("tag_info", "expected_tag"),

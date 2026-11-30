@@ -7,7 +7,7 @@ import json
 import logging
 import tarfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -296,16 +296,26 @@ def test_prepare_component_extracts_and_pushes(tmp_path: Path) -> None:
         assert (directory / subdir).is_dir()
         return "sha256:deadbeef"
 
+    retry_recorder = MagicMock()
+
     with (
         patch(f"{TASK}.skopeo.copy", side_effect=fake_copy),
         patch(f"{TASK}.oras_push", side_effect=fake_oras_push),
     ):
-        uri = prepare_component("my-comp", "quay.io/img@sha256:abc", "quay.io/org/ta", None)
+        uri = prepare_component(
+            "my-comp",
+            "quay.io/img@sha256:abc",
+            "quay.io/org/ta",
+            None,
+            retry_recorder,
+        )
 
     assert uri == "oci://quay.io/org/ta@sha256:deadbeef"
     assert pushed_args["tag"] == "quay.io/org/ta:my-comp"
     assert pushed_args["subdir"] == "."
     assert pushed_args["extra_args"] is None
+    retry_recorder.mark_unsafe_operation_started.assert_called_once()
+    retry_recorder.mark_unsafe_operation_completed.assert_called_once()
 
 
 def test_prepare_component_passes_extra_args(tmp_path: Path) -> None:
@@ -320,6 +330,8 @@ def test_prepare_component_passes_extra_args(tmp_path: Path) -> None:
         captured_extra.append(extra_args)
         return "sha256:aaa"
 
+    retry_recorder = MagicMock()
+
     with (
         patch(f"{TASK}.skopeo.copy", side_effect=fake_copy),
         patch(f"{TASK}.oras_push", side_effect=fake_oras_push),
@@ -329,6 +341,7 @@ def test_prepare_component_passes_extra_args(tmp_path: Path) -> None:
             "img@sha256:a",
             "quay.io/ta",
             ["--registry-config", "/auth.json"],
+            retry_recorder,
         )
 
     assert captured_extra[0] == ["--registry-config", "/auth.json"]
@@ -346,7 +359,7 @@ def test_prepare_component_raises_on_empty_extract(tmp_path: Path) -> None:
 
     with patch(f"{TASK}.skopeo.copy", side_effect=fake_copy):
         with pytest.raises(RuntimeError, match="No files extracted"):
-            prepare_component("c", "img@sha256:a", "quay.io/ta", None)
+            prepare_component("c", "img@sha256:a", "quay.io/ta", None, MagicMock())
 
 
 # --- prepare_all_components ---
@@ -359,11 +372,11 @@ def test_prepare_all_components_succeeds() -> None:
         {"name": "b", "containerImage": "img-b@sha256:bbb"},
     ]
 
-    def fake_prepare(name, image, storage, args):
+    def fake_prepare(name, image, storage, args, retry_recorder):
         return f"oci://{storage}@sha256:{name}"
 
     with patch(f"{TASK}.prepare_component", side_effect=fake_prepare):
-        result = prepare_all_components(components, "quay.io/ta", None, 4)
+        result = prepare_all_components(components, "quay.io/ta", None, 4, MagicMock())
 
     assert result == {
         "a": "oci://quay.io/ta@sha256:a",
@@ -378,14 +391,14 @@ def test_prepare_all_components_raises_on_failure() -> None:
         {"name": "b", "containerImage": "img-b@sha256:bbb"},
     ]
 
-    def fake_prepare(name, image, storage, args):
+    def fake_prepare(name, image, storage, args, retry_recorder):
         if name == "b":
             raise RuntimeError("pull failed")
         return f"oci://{storage}@sha256:{name}"
 
     with patch(f"{TASK}.prepare_component", side_effect=fake_prepare):
         with pytest.raises(RuntimeError, match="1 component"):
-            prepare_all_components(components, "quay.io/ta", None, 4)
+            prepare_all_components(components, "quay.io/ta", None, 4, MagicMock())
 
 
 # --- submit_signing_request ---
@@ -393,7 +406,8 @@ def test_prepare_all_components_raises_on_failure() -> None:
 
 def test_submit_signing_request_calls_create_with_expected_params() -> None:
     """submit_signing_request passes correct params and labels."""
-    config = _make_config()
+    retry_recorder = MagicMock()
+    config = _make_config(retry_safety_recorder=retry_recorder)
 
     with patch(f"{TASK}.create_internal_request") as mock_create:
         mock_create.return_value = "generic-signing-xyz"
@@ -430,6 +444,14 @@ def test_submit_signing_request_calls_create_with_expected_params() -> None:
     assert call_kwargs.kwargs["timeout"] == 1800
     assert call_kwargs.kwargs["service_account"] == "signing-pipeline-sa"
     assert call_kwargs.kwargs["cleanup"] is False
+    retry_recorder.mark_unsafe_operation_started.assert_called_once_with(
+        "Started submitting artifact-signing request.",
+        details={"component_name": "comp-a", "signing_key": "key-a"},
+    )
+    retry_recorder.mark_unsafe_operation_completed.assert_called_once_with(
+        "Submitted artifact-signing request.",
+        details={"component_name": "comp-a", "signing_key": "key-a"},
+    )
 
 
 def test_submit_signing_request_passes_sign_method() -> None:
@@ -450,7 +472,8 @@ def test_submit_signing_request_raises_on_wait_error() -> None:
         InternalRequestWaitError,
     )
 
-    config = _make_config()
+    retry_recorder = MagicMock()
+    config = _make_config(retry_safety_recorder=retry_recorder)
 
     with patch(
         f"{TASK}.create_internal_request",
@@ -458,6 +481,12 @@ def test_submit_signing_request_raises_on_wait_error() -> None:
     ):
         with pytest.raises(RuntimeError, match="Signing failed for 'comp-a'"):
             submit_signing_request("comp-a", "oci://ta@sha256:aaa", "key-a", config)
+
+    retry_recorder.mark_unsafe_operation_started.assert_called_once_with(
+        "Started submitting artifact-signing request.",
+        details={"component_name": "comp-a", "signing_key": "key-a"},
+    )
+    retry_recorder.mark_unsafe_operation_completed.assert_not_called()
 
 
 # --- submit_all_signing_requests ---
@@ -488,6 +517,45 @@ def test_submit_all_signing_requests_multiple_keys() -> None:
     assert mock_submit.call_count == 2
     keys_submitted = {call.args[2] for call in mock_submit.call_args_list}
     assert keys_submitted == {"key-1", "key-2"}
+
+
+def test_submit_all_signing_requests_marks_each_component_key_submission() -> None:
+    """Mark each component/key InternalRequest submission as unsafe."""
+    retry_recorder = MagicMock()
+    prepared = {
+        "a": "oci://ta@sha256:aaa",
+        "b": "oci://ta@sha256:bbb",
+    }
+    config = _make_config(retry_safety_recorder=retry_recorder, concurrent_limit=2)
+
+    with patch(f"{TASK}.create_internal_request", return_value="ir-name"):
+        submit_all_signing_requests(prepared, ["key-1", "key-2"], config)
+
+    expected_details = {
+        ("a", "key-1"),
+        ("a", "key-2"),
+        ("b", "key-1"),
+        ("b", "key-2"),
+    }
+    started_details = {
+        (
+            call.kwargs["details"]["component_name"],
+            call.kwargs["details"]["signing_key"],
+        )
+        for call in retry_recorder.mark_unsafe_operation_started.call_args_list
+    }
+    completed_details = {
+        (
+            call.kwargs["details"]["component_name"],
+            call.kwargs["details"]["signing_key"],
+        )
+        for call in retry_recorder.mark_unsafe_operation_completed.call_args_list
+    }
+
+    assert retry_recorder.mark_unsafe_operation_started.call_count == 4
+    assert retry_recorder.mark_unsafe_operation_completed.call_count == 4
+    assert started_details == expected_details
+    assert completed_details == expected_details
 
 
 def test_submit_all_signing_requests_raises_on_failure() -> None:
@@ -695,7 +763,7 @@ def test_main_reads_oras_options_from_env(
 
     captured_args: list[list[str] | None] = []
 
-    def fake_prepare(components, storage, extra_args, limit):
+    def fake_prepare(components, storage, extra_args, limit, retry_recorder):
         captured_args.append(extra_args)
         return {"c1": "oci://ta@sha256:abc"}
 

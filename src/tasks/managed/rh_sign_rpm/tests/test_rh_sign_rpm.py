@@ -223,8 +223,13 @@ def test_run_success(
 ) -> None:
     """Create the signing InternalRequest and write the signed OCI artifact result."""
     create, fetch_results = request_mocks
+    retry_recorder = MagicMock()
 
-    run(**workflow_args)
+    with patch(
+        f"{IMPLEMENTATION}.retry_safety.RetrySafetyRecorder.from_env",
+        return_value=retry_recorder,
+    ):
+        run(**workflow_args)
 
     create.assert_called_once()
     assert create.call_args.args[0] == "direct-rpm-signing"
@@ -242,6 +247,8 @@ def test_run_success(
         workflow_args["result_path"].read_text()
         == "oci://registry.example.com/signed@sha256:abc"
     )
+    retry_recorder.mark_unsafe_operation_started.assert_called_once()
+    retry_recorder.mark_unsafe_operation_completed.assert_called_once()
 
 
 @pytest.mark.parametrize("path_arg", ["data_path", "artifacts_json_path"])
@@ -276,6 +283,49 @@ def test_run_request_wait_failure(
 
     assert exc_info.value.__cause__ is error
     fetch_results.assert_not_called()
+
+
+def test_run_invalid_request_timeout_fails_before_marking_unsafe(
+    workflow_args: dict[str, Any], request_mocks: tuple[MagicMock, MagicMock]
+) -> None:
+    """Reject an invalid timeout before persisting an unsafe retry-safety marker."""
+    workflow_args["request_timeout"] = "not-a-number"
+    create, fetch_results = request_mocks
+    retry_recorder = MagicMock()
+
+    with patch(
+        f"{IMPLEMENTATION}.retry_safety.RetrySafetyRecorder.from_env",
+        return_value=retry_recorder,
+    ):
+        with pytest.raises(ValueError, match="invalid literal"):
+            run(**workflow_args)
+
+    create.assert_not_called()
+    fetch_results.assert_not_called()
+    retry_recorder.mark_unsafe_operation_started.assert_not_called()
+    retry_recorder.mark_unsafe_operation_completed.assert_not_called()
+
+
+def test_run_missing_signing_params_fail_before_marking_unsafe(
+    workflow_args: dict[str, Any], request_mocks: tuple[MagicMock, MagicMock]
+) -> None:
+    """Reject missing signing config before persisting an unsafe retry-safety marker."""
+    data_file = Path(workflow_args["data_dir"]) / workflow_args["data_path"]
+    data_file.write_text(json.dumps({"signOptions": {}}), encoding="utf-8")
+    create, fetch_results = request_mocks
+    retry_recorder = MagicMock()
+
+    with patch(
+        f"{IMPLEMENTATION}.retry_safety.RetrySafetyRecorder.from_env",
+        return_value=retry_recorder,
+    ):
+        with pytest.raises(KeyError, match="signKeytab"):
+            run(**workflow_args)
+
+    create.assert_not_called()
+    fetch_results.assert_not_called()
+    retry_recorder.mark_unsafe_operation_started.assert_not_called()
+    retry_recorder.mark_unsafe_operation_completed.assert_not_called()
 
 
 @pytest.mark.parametrize("results", [{}, {"signed_rpms_oci_artifact": ""}])

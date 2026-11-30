@@ -11,12 +11,18 @@ import subprocess
 import tempfile
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
-from release_service_utils.helpers import authentication, file, memory_throttle, skopeo
+from release_service_utils.helpers import (
+    authentication,
+    file,
+    memory_throttle,
+    retry_safety,
+    skopeo,
+)
 from release_service_utils.helpers.logger import logger
 from release_service_utils.helpers.subprocess_cmd import run_cmd
 
@@ -62,6 +68,9 @@ class KeylessConfig:
     tuf_url: str
     oidc_token_path: Path
     certificate_identity: str
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder = field(
+        default_factory=retry_safety.RetrySafetyRecorder.disabled
+    )
 
 
 def certificate_identity_from_oidc_token(token_path: Path) -> str:
@@ -430,7 +439,15 @@ def sign_item(
         ]
 
         logger.info("Signing %s (%s)", item.identity, item.digest)
+        config.retry_safety_recorder.mark_unsafe_operation_started(
+            "Started keyless image signing.",
+            details={"identity": item.identity, "digest": item.digest},
+        )
         run_cosign_with_retry(sign_args, retries=retries, env=cosign_env)
+        config.retry_safety_recorder.mark_unsafe_operation_completed(
+            "Completed keyless image signing.",
+            details={"identity": item.identity, "digest": item.digest},
+        )
         logger.info("Signed %s (%s) successfully", item.identity, item.digest)
 
 
@@ -606,6 +623,7 @@ def main(argv: list[str] | None = None) -> int:
         tuf_url=args.tuf_url,
         oidc_token_path=args.oidc_token_path,
         certificate_identity=certificate_identity,
+        retry_safety_recorder=retry_safety.RetrySafetyRecorder.from_env(),
     )
 
     initialize_tuf(args.tuf_url)
