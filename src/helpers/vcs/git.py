@@ -101,8 +101,9 @@ def clone(
 ) -> Path:
     """Clone *clone_url* into *parent_dir*.
 
-    When *shallow* is true, perform a depth-1 shallow clone and optional
-    sparse checkout of *sparse_dirs* at *revision*.
+    When *shallow* is true, perform a depth-1 shallow clone and sparse
+    checkout of *sparse_dirs*. When *revision* is set, pass ``--branch`` and
+    check that ref out; otherwise clone and check out the remote default HEAD.
 
     Does not pass `--filter=blob:none`: combined with `--depth 1`, that filter
     disables server-side bitmap reachability indexes and forces the server
@@ -118,24 +119,21 @@ def clone(
         msg = f"clone destination already exists: {repo_dir}"
         raise FileExistsError(msg)
     if shallow:
-        if revision is None:
-            msg = "revision is required for a shallow clone"
-            raise ValueError(msg)
         if not sparse_dirs:
             msg = "sparse_dirs is required for a shallow clone"
             raise ValueError(msg)
+        clone_cmd = [
+            "git",
+            "clone",
+            "--no-checkout",
+            "--depth",
+            "1",
+        ]
+        if revision is not None:
+            clone_cmd.extend(["--branch", revision])
+        clone_cmd.extend([clone_url, str(repo_dir)])
         _run_git_cmd(
-            [
-                "git",
-                "clone",
-                "--no-checkout",
-                "--depth",
-                "1",
-                "--branch",
-                revision,
-                clone_url,
-                str(repo_dir),
-            ],
+            clone_cmd,
             cwd=parent_dir,
             stderr_path=stderr_path,
         )
@@ -144,8 +142,11 @@ def clone(
             cwd=repo_dir,
             stderr_path=stderr_path,
         )
+        checkout_cmd = ["git", "checkout"]
+        if revision is not None:
+            checkout_cmd.append(revision)
         _run_git_cmd(
-            ["git", "checkout", revision],
+            checkout_cmd,
             cwd=repo_dir,
             stderr_path=stderr_path,
         )
@@ -568,9 +569,13 @@ def _push_argv(
     branch: str | None,
     *,
     force: bool,
+    set_upstream: bool = False,
 ) -> list[str]:
     """Build the `git push` argv for *remote* and optional *branch*."""
-    argv = ["git", "push", remote]
+    argv = ["git", "push"]
+    if set_upstream:
+        argv.append("-u")
+    argv.append(remote)
     if force:
         argv.append("--force")
     if branch is not None:
@@ -610,6 +615,7 @@ def push(
     *,
     remote: str = "origin",
     force: bool = False,
+    set_upstream: bool = False,
     retries: int = 0,
     rebase_branch: str | None = None,
     stderr_path: Path | None = None,
@@ -617,15 +623,16 @@ def push(
     """Push to *remote* via the git CLI.
 
     When *branch* is set, push that ref; otherwise push the current branch.
-    With *rebase_branch* set and *retries* > 0, run `pull --rebase` after each
-    rejected push and retry with exponential backoff.
+    With *set_upstream* true, pass `-u` so Git remembers this as the branch's
+    upstream. With *rebase_branch* set and *retries* > 0, run `pull --rebase`
+    after each rejected push and retry with exponential backoff.
     """
     if retries > 0 and rebase_branch is None:
         msg = "rebase_branch is required when retries > 0"
         raise ValueError(msg)
     if retries == 0 and rebase_branch is None:
         _run_git_cmd(
-            _push_argv(remote, branch, force=force),
+            _push_argv(remote, branch, force=force, set_upstream=set_upstream),
             cwd=repo_dir,
             stderr_path=stderr_path,
         )
@@ -646,7 +653,7 @@ def push(
         current_attempt = attempt
         try:
             _run_git_cmd(
-                _push_argv(remote, branch, force=force),
+                _push_argv(remote, branch, force=force, set_upstream=set_upstream),
                 cwd=repo_dir,
                 stderr_path=stderr_path,
             )
