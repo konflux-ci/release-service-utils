@@ -105,7 +105,9 @@ def inspect_image(
 
     """
     logger.info(f"Inspecting image: {index}")
-    kwargs: dict[str, Any] = {"config": config}
+    # ``skopeo inspect`` includes every repository tag unless --no-tags is
+    # supplied. This task only needs the requested image's digest or config.
+    kwargs: dict[str, Any] = {"config": config, "no_tags": True}
     if credential:
         kwargs["creds"] = credential
     if retry_times is not None:

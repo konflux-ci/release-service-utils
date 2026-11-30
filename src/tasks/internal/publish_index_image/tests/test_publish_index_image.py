@@ -125,6 +125,7 @@ class TestInspectImage:
         mock_inspect.assert_called_once_with(
             "quay.io/image:tag",
             config=False,
+            no_tags=True,
             creds="user:pass",
         )
 
@@ -145,6 +146,7 @@ class TestInspectImage:
         mock_inspect.assert_called_once_with(
             "quay.io/image:tag",
             config=True,
+            no_tags=True,
             creds="user:pass",
         )
 
@@ -196,7 +198,7 @@ class TestInspectImage:
         result = inspect_image("quay.io/image:tag", None, logger=mock.Mock())
 
         assert result == inspect_data
-        mock_inspect.assert_called_once_with("quay.io/image:tag", config=False)
+        mock_inspect.assert_called_once_with("quay.io/image:tag", config=False, no_tags=True)
 
     @mock.patch(f"{TASK}.inspect")
     def test_inspect_with_retry_times(self, mock_inspect) -> None:
@@ -213,6 +215,7 @@ class TestInspectImage:
         mock_inspect.assert_called_once_with(
             "quay.io/image:tag",
             config=False,
+            no_tags=True,
             creds="user:pass",
             retry_times=5,
         )
