@@ -27,7 +27,7 @@ from release_service_utils.helpers.logger import logger
 # not listed here is never identity merged. Instead it's just concatenated
 # and deduplicated.
 _DATA_MERGE_KEYS: dict[str, list[str]] = {
-    "components": ["name"],
+    "components": ["name", "version"],
     "repositories": ["url"],
     "starmap": ["name"],
     "cves": ["key", "component"],
@@ -224,6 +224,36 @@ def _log_json(label: str, data: Any) -> None:
     logger.info("%s", json.dumps(data, indent=2))
 
 
+def check_mixed_component_versions(merged: dict[str, Any]) -> None:
+    """Require 'version' on every data.mapping.components entry once one is present."""
+    components = (merged.get("mapping") or {}).get("components")
+    if not isinstance(components, list):
+        return
+
+    versioned_names: set[str] = set()
+    names_without_version: set[str] = set()
+    for component in components:
+        version = component.get("version")
+        if version is not None and not isinstance(version, str):
+            raise ValueError(
+                f"Component '{component.get('name')}' has a non-string 'version': {version}"
+            )
+        name = component.get("name")
+        if not name:
+            continue
+        if version:
+            versioned_names.add(name)
+        else:
+            names_without_version.add(name)
+
+    mixed = sorted(versioned_names & names_without_version)
+    if mixed:
+        raise ValueError(
+            "data.mapping.components has a mix of versioned and unversioned "
+            f"components. Versions must be used on all components or none: {mixed}"
+        )
+
+
 def collect(
     *,
     release: str,
@@ -278,6 +308,9 @@ def collect(
     _log_json("Merged data after ReleasePlan", merged)
     merged = json_merge.merge_deep_union_arrays(merged, rpa_data, _DATA_MERGE_KEYS)
     _log_json("Merged data after ReleasePlanAdmission", merged)
+
+    # Backward compatibility: remove once every component has a version.
+    check_mixed_component_versions(merged)
 
     pipeline_metadata = resolve_pipeline_ref(rpa_json)
     logger.info("Release Pipeline Ref Info:")

@@ -13,6 +13,7 @@ import pytest
 from release_service_utils.tasks.managed.collect_data import (
     CollectDataResult,
     check_data_key_sources,
+    check_mixed_component_versions,
     collect,
     flatten_collectors,
     main,
@@ -442,6 +443,63 @@ class TestCheckDataKeySources:
             )
 
 
+class TestCheckMixedComponentVersions:
+    """Tests for the check_mixed_component_versions function."""
+
+    def test_mixed_versions_for_same_name_raises(self) -> None:
+        """Test a component with both a versioned and an unversioned entry raises."""
+        with pytest.raises(ValueError, match="mix of versioned and unversioned"):
+            check_mixed_component_versions(
+                {
+                    "mapping": {
+                        "components": [
+                            {"name": "app"},
+                            {"name": "app", "version": "stable"},
+                        ]
+                    }
+                }
+            )
+
+    def test_no_components_have_a_version(self) -> None:
+        """Test components with no version set at all pass."""
+        check_mixed_component_versions(
+            {"mapping": {"components": [{"name": "app"}, {"name": "other"}]}}
+        )
+
+    def test_all_components_have_a_version(self) -> None:
+        """Test components that all set a version pass."""
+        check_mixed_component_versions(
+            {
+                "mapping": {
+                    "components": [
+                        {"name": "app", "version": "stable"},
+                        {"name": "app", "version": "nightly"},
+                    ]
+                }
+            }
+        )
+
+    def test_non_string_version_raises(self) -> None:
+        """Test a component whose version is not a string raises."""
+        with pytest.raises(ValueError, match="non-string"):
+            check_mixed_component_versions(
+                {"mapping": {"components": [{"name": "app", "version": 3.4}]}}
+            )
+
+    def test_null_version_treated_as_no_version(self) -> None:
+        """Test a null version is treated the same as a missing one."""
+        check_mixed_component_versions(
+            {
+                "mapping": {
+                    "components": [
+                        {"name": "app", "version": None},
+                        {"name": "app"},
+                    ]
+                }
+            }
+        )
+
+
 class TestCollect:
     """Tests for the collect function returning a CollectDataResult."""
 
@@ -643,18 +701,24 @@ class TestDataMergeKeys:
             ).merged_data
 
     def test_repositories_merged_across_release_releaseplan_and_rpa(self) -> None:
-        """Repositories tagged by all three resources merge into one entry."""
+        """Repositories tagged by all three resources merge, per version."""
         release_data = {
             "mapping": {
                 "components": [
                     {
                         "name": "c",
+                        "version": "stable",
                         "repositories": [
                             {"url": "quay.io/x/y", "tags": ["release"]},
                             {"url": "quay.io/x/z", "tags": ["only-release"]},
                         ],
                         "componentTags": ["release-ct"],
-                    }
+                    },
+                    {
+                        "name": "c",
+                        "version": "nightly",
+                        "repositories": [{"url": "quay.io/x/n", "tags": ["release-nightly"]}],
+                    },
                 ],
                 "defaults": {"pushSourceContainer": True, "tags": ["default"]},
             }
@@ -664,6 +728,7 @@ class TestDataMergeKeys:
                 "components": [
                     {
                         "name": "c",
+                        "version": "stable",
                         "repositories": [{"url": "quay.io/x/y", "tags": ["releaseplan"]}],
                         "componentTags": ["rp-ct"],
                     }
@@ -675,8 +740,14 @@ class TestDataMergeKeys:
                 "components": [
                     {
                         "name": "c",
+                        "version": "stable",
                         "repositories": [{"url": "quay.io/x/y", "tags": ["rpa"]}],
-                    }
+                    },
+                    {
+                        "name": "c",
+                        "version": "nightly",
+                        "repositories": [{"url": "quay.io/x/n", "tags": ["rpa-nightly"]}],
+                    },
                 ],
                 "defaults": {"pushSourceContainer": False, "tags": ["default"]},
             }
@@ -685,12 +756,20 @@ class TestDataMergeKeys:
         assert merged["mapping"]["components"] == [
             {
                 "name": "c",
+                "version": "stable",
                 "componentTags": ["release-ct", "rp-ct"],
                 "repositories": [
                     {"url": "quay.io/x/z", "tags": ["only-release"]},
                     {"url": "quay.io/x/y", "tags": ["release", "releaseplan", "rpa"]},
                 ],
-            }
+            },
+            {
+                "name": "c",
+                "version": "nightly",
+                "repositories": [
+                    {"url": "quay.io/x/n", "tags": ["release-nightly", "rpa-nightly"]}
+                ],
+            },
         ]
         assert merged["mapping"]["defaults"] == {
             "pushSourceContainer": False,
@@ -698,11 +777,20 @@ class TestDataMergeKeys:
         }
 
     def test_starmap_merged_across_release_and_rpa(self) -> None:
-        """A starmap entry's settings from two resources merge into one."""
+        """A starmap entry's settings from two resources merge, per version."""
         release_data = {
             "mapping": {
                 "components": [
-                    {"name": "c", "starmap": [{"name": "disk-image", "cloud": "aws"}]}
+                    {
+                        "name": "c",
+                        "version": "stable",
+                        "starmap": [{"name": "disk-image", "cloud": "aws"}],
+                    },
+                    {
+                        "name": "c",
+                        "version": "nightly",
+                        "starmap": [{"name": "disk-image", "cloud": "gcp"}],
+                    },
                 ]
             }
         }
@@ -711,8 +799,14 @@ class TestDataMergeKeys:
                 "components": [
                     {
                         "name": "c",
+                        "version": "stable",
                         "starmap": [{"name": "disk-image", "workflow": "community"}],
-                    }
+                    },
+                    {
+                        "name": "c",
+                        "version": "nightly",
+                        "starmap": [{"name": "disk-image", "workflow": "internal"}],
+                    },
                 ]
             }
         }
@@ -720,8 +814,14 @@ class TestDataMergeKeys:
         assert merged["mapping"]["components"] == [
             {
                 "name": "c",
+                "version": "stable",
                 "starmap": [{"name": "disk-image", "cloud": "aws", "workflow": "community"}],
-            }
+            },
+            {
+                "name": "c",
+                "version": "nightly",
+                "starmap": [{"name": "disk-image", "cloud": "gcp", "workflow": "internal"}],
+            },
         ]
 
     def test_rpm_repositories_merged_by_name_and_arch_not_just_name(self) -> None:
@@ -818,6 +918,142 @@ class TestDataMergeKeys:
 
     def test_files_not_merged_by_source_kept_as_separate_entries(self) -> None:
         """Entries sharing source both survive because "files" is not in _DATA_MERGE_KEYS."""
+        release_data = {
+            "mapping": {
+                "components": [
+                    {
+                        "name": "c",
+                        "version": "nightly",
+                        "files": [{"source": "roxctl", "arch": "amd64", "os": "linux"}],
+                    }
+                ]
+            }
+        }
+        rpa_data = {
+            "mapping": {
+                "components": [
+                    {
+                        "name": "c",
+                        "version": "nightly",
+                        "files": [{"source": "roxctl", "arch": "amd64", "os": "darwin"}],
+                    }
+                ]
+            }
+        }
+        merged = self._collect(release_data, {}, rpa_data)
+        files = merged["mapping"]["components"][0]["files"]
+        assert len(files) == 2
+        assert {f["os"] for f in files} == {"linux", "darwin"}
+
+    # Backward compatibility: This can be removed once every component
+    # moves to having a version.
+    def test_repositories_merged_by_name_alone_without_version(self) -> None:
+        """Same as test_repositories_merged_across_release_releaseplan_and_rpa, no version."""
+        release_data = {
+            "mapping": {
+                "components": [
+                    {
+                        "name": "c",
+                        "repositories": [
+                            {"url": "quay.io/x/y", "tags": ["release"]},
+                            {"url": "quay.io/x/z", "tags": ["only-release"]},
+                        ],
+                        "componentTags": ["release-ct"],
+                    },
+                    {
+                        "name": "c",
+                        "repositories": [{"url": "quay.io/x/n", "tags": ["release-nightly"]}],
+                    },
+                ],
+                "defaults": {"pushSourceContainer": True, "tags": ["default"]},
+            }
+        }
+        release_plan_data = {
+            "mapping": {
+                "components": [
+                    {
+                        "name": "c",
+                        "repositories": [{"url": "quay.io/x/y", "tags": ["releaseplan"]}],
+                        "componentTags": ["rp-ct"],
+                    }
+                ]
+            }
+        }
+        rpa_data = {
+            "mapping": {
+                "components": [
+                    {
+                        "name": "c",
+                        "repositories": [{"url": "quay.io/x/y", "tags": ["rpa"]}],
+                    },
+                    {
+                        "name": "c",
+                        "repositories": [{"url": "quay.io/x/n", "tags": ["rpa-nightly"]}],
+                    },
+                ],
+                "defaults": {"pushSourceContainer": False, "tags": ["default"]},
+            }
+        }
+        merged = self._collect(release_data, release_plan_data, rpa_data)
+        # With no version, both "c" entries on each side share one identity
+        # and merge into a single component.
+        assert merged["mapping"]["components"] == [
+            {
+                "name": "c",
+                "componentTags": ["release-ct", "rp-ct"],
+                "repositories": [
+                    {"url": "quay.io/x/z", "tags": ["only-release"]},
+                    {"url": "quay.io/x/y", "tags": ["release", "releaseplan", "rpa"]},
+                    {"url": "quay.io/x/n", "tags": ["release-nightly", "rpa-nightly"]},
+                ],
+            }
+        ]
+        assert merged["mapping"]["defaults"] == {
+            "pushSourceContainer": False,
+            "tags": ["default"],
+        }
+
+    # Backward compatibility: This can be removed once every component
+    # moves to having a version.
+    def test_starmap_merged_by_name_alone_without_version(self) -> None:
+        """Same as test_starmap_merged_across_release_and_rpa, no version."""
+        release_data = {
+            "mapping": {
+                "components": [
+                    {"name": "c", "starmap": [{"name": "disk-image", "cloud": "aws"}]},
+                    {"name": "c", "starmap": [{"name": "disk-image", "cloud": "gcp"}]},
+                ]
+            }
+        }
+        rpa_data = {
+            "mapping": {
+                "components": [
+                    {
+                        "name": "c",
+                        "starmap": [{"name": "disk-image", "workflow": "community"}],
+                    },
+                    {
+                        "name": "c",
+                        "starmap": [{"name": "disk-image", "workflow": "internal"}],
+                    },
+                ]
+            }
+        }
+        merged = self._collect(release_data, {}, rpa_data)
+        # With no version, both "c" entries on each side share one identity
+        # and fold into each other first, so the second entry's "cloud" and
+        # "workflow" values win over the first.
+        assert merged["mapping"]["components"] == [
+            {
+                "name": "c",
+                "starmap": [{"name": "disk-image", "cloud": "gcp", "workflow": "internal"}],
+            }
+        ]
+
+    # Backward compatibility: This can be removed once every component
+    # moves to having a version.
+    def test_files_merged_by_name_alone_without_version(self) -> None:
+        """Same as test_files_not_merged_by_source_kept_as_separate_entries, no version."""
         release_data = {
             "mapping": {
                 "components": [
