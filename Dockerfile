@@ -38,13 +38,19 @@ RUN ARCH=$(uname -m) && \
     fi && \
     # -f: fail (non-zero exit) on HTTP errors instead of saving the error page as the binary
     # -sS: silent but still show errors; -L: follow redirects
-    curl -fsSL https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${GO_ARCH} -o /usr/bin/yq &&\
-    curl -fsSL https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${GO_ARCH}/kubectl -o /usr/bin/kubectl &&\
-    curl -fsSL https://github.com/operator-framework/operator-registry/releases/download/${OPM_VERSION}/linux-${GO_ARCH}-opm -o /usr/bin/opm &&\
-    curl -fsSL https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/glab_${GLAB_VERSION}_linux_${GO_ARCH}.tar.gz -o /tmp/glab.tar.gz &&\
-    curl -fsSL https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${GO_ARCH}.tar.gz -o /tmp/gh.tar.gz &&\
-    curl -fsSL https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_${GO_ARCH}.tar.gz -o /tmp/syft.tar.gz &&\
-    curl -fsSL https://github.com/kubearchive/kubearchive/releases/download/v${KUBEARCHIVE_VERSION}/kubectl-ka-linux-${GO_ARCH} -o /usr/bin/kubectl-ka &&\
+    download() { \
+        printf 'Downloading %s\n' "$1" && \
+        curl -fsSL -o "$2" \
+            --write-out '%{onerror}%{stderr}Download failed (HTTP %{http_code}, host %{urle.host}, redirects %{num_redirects})\n' \
+            "$1"; \
+    } && \
+    download "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${GO_ARCH}" /usr/bin/yq && \
+    download "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${GO_ARCH}/kubectl" /usr/bin/kubectl && \
+    download "https://github.com/operator-framework/operator-registry/releases/download/${OPM_VERSION}/linux-${GO_ARCH}-opm" /usr/bin/opm && \
+    download "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/glab_${GLAB_VERSION}_linux_${GO_ARCH}.tar.gz" /tmp/glab.tar.gz && \
+    download "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${GO_ARCH}.tar.gz" /tmp/gh.tar.gz && \
+    download "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_${GO_ARCH}.tar.gz" /tmp/syft.tar.gz && \
+    download "https://github.com/kubearchive/kubearchive/releases/download/v${KUBEARCHIVE_VERSION}/kubectl-ka-linux-${GO_ARCH}" /usr/bin/kubectl-ka && \
     if [ "$GO_ARCH" = "amd64" ]; then \
         YQ_SHA256=c5a92a572b3bd0024c7b1fe8072be3251156874c05f017c23f9db7b3254ae71a; \
         KUBECTL_SHA256=4f38ee903f35b300d3b005a9c6bfb9a46a57f92e89ae602ef9c129b91dc6c5a5; \
