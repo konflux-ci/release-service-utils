@@ -12,6 +12,7 @@ from unittest import mock
 import close_advisory_issues
 import pytest
 import requests
+from release_service_utils.helpers import retry_safety
 from requests.auth import HTTPBasicAuth
 
 
@@ -160,6 +161,38 @@ def test_close_issue_with_comment_posts_transition_payload() -> None:
     )
 
 
+def test_close_issue_with_comment_marks_rejected_request_as_not_performed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Restore the safe state when Jira rejects the close request before any change."""
+    result_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(result_path))
+    session = mock.MagicMock()
+    auth = HTTPBasicAuth("user", "token")
+    response = requests.Response()
+    response.status_code = 403
+    error = requests.HTTPError("forbidden", response=response)
+
+    with mock.patch(
+        "close_advisory_issues.close_advisory_issues.jira_post_json",
+        side_effect=error,
+    ):
+        with pytest.raises(requests.HTTPError, match="forbidden"):
+            close_advisory_issues.close_issue_with_comment(
+                session,
+                "https://example.test/issue/ISSUE-123",
+                auth,
+                "91",
+                "Fixed in Konflux Advisory https://example.test/advisory",
+            )
+
+    report = retry_safety.load_result(result_path)
+    assert report.is_safe_to_retry is True
+    assert report.unsafe_operation_in_progress is False
+    assert report.unsafe_operations_completed == 0
+
+
 def test_add_issue_comment_posts_body_payload() -> None:
     """POST a standalone comment to the issue."""
     session = mock.MagicMock()
@@ -197,8 +230,11 @@ def test_process_fixed_issue_skips_missing_source(
 
 def test_close_advisory_issues_skips_jira_setup_without_eligible_issues(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Do not read Jira secrets when there are no Jira-eligible fixed issues."""
+    result_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(result_path))
     _write_data(tmp_path / "data.json", {"foo": "bar"})
     with mock.patch(
         "close_advisory_issues.close_advisory_issues.read_jira_credentials"
@@ -214,6 +250,45 @@ def test_close_advisory_issues_skips_jira_setup_without_eligible_issues(
             )
     read_creds.assert_not_called()
     create_session.assert_not_called()
+    assert not result_path.exists()
+
+
+def test_close_advisory_issues_records_uncertain_transition_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep an unconfirmed transition in progress after a successful fallback comment."""
+    result_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(result_path))
+    _write_jira_secret(tmp_path / "secrets")
+    _write_data(
+        tmp_path / "data.json",
+        {"releaseNotes": {"issues": {"fixed": [_fixed_issue("ISSUE-123")]}}},
+    )
+    with (
+        mock.patch(
+            "close_advisory_issues.close_advisory_issues.jira_get_json",
+            side_effect=[
+                {"fields": {"status": {"name": "Open"}}},
+                {"transitions": [{"id": "91", "name": "Closed"}]},
+            ],
+        ),
+        mock.patch(
+            "close_advisory_issues.close_advisory_issues.jira_post_json",
+            side_effect=[requests.ReadTimeout("response lost"), None],
+        ) as post_json,
+    ):
+        close_advisory_issues.close_advisory_issues(
+            data_dir=tmp_path,
+            data_path=Path("data.json"),
+            advisory_url="https://access.redhat.com/errata/RHBA-2025:1111",
+            secret_path=tmp_path / "secrets",
+        )
+
+    assert post_json.call_count == 2
+    report = retry_safety.load_result(result_path)
+    assert not report.is_safe_to_retry
+    assert report.unsafe_operations_in_progress_count == 0
+    assert report.unsafe_operations_completed == 1
 
 
 def test_close_advisory_issues_skips_jira_setup_for_unsupported_trackers_only(

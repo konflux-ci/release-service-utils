@@ -510,7 +510,8 @@ def test_gitlab_create_mr_returns_json() -> None:
         gitlab_client=_mock_gitlab_client(),
     )
     assert json.loads(out) == {
-        "merge_request": "https://gitlab.com/org/up/-/merge_requests/99"
+        "merge_request": "https://gitlab.com/org/up/-/merge_requests/99",
+        "merge_request_write_performed": True,
     }
 
 
@@ -561,7 +562,10 @@ def test_gitlab_create_mr_closes_after_when_requested() -> None:
             gitlab_client=client,
             close_after=True,
         )
-    assert json.loads(out) == {"merge_request": created.web_url}
+    assert json.loads(out) == {
+        "merge_request": created.web_url,
+        "merge_request_write_performed": True,
+    }
     cleanup.assert_called_once_with(
         client,
         "https://gitlab.cee.redhat.com/rhtap-release/managed-tenants-stage",
@@ -1504,6 +1508,7 @@ def test_find_existing_mr_with_same_diff(tmp_path: Path) -> None:
     assert info is not None
     assert json.loads(info) == {
         "merge_request": "https://gitlab.com/org/up/-/merge_requests/99",
+        "merge_request_write_performed": False,
         "str": "There is an existing MR with the same updates in the repo",
     }
 
@@ -1547,7 +1552,11 @@ def test_find_existing_mr_with_same_diff_closes_when_requested(tmp_path: Path) -
             close_after=True,
         )
     assert info is not None
-    assert "merge_requests/99" in info
+    assert json.loads(info) == {
+        "merge_request": "https://gitlab.com/org/up/-/merge_requests/99",
+        "merge_request_write_performed": True,
+        "str": "There is an existing MR with the same updates in the repo",
+    }
     cleanup.assert_called_once_with(client, "org/up", existing_mr, "deadbeef")
 
 

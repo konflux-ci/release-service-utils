@@ -30,6 +30,7 @@ Container image (UBI9) with Python scripts, wrappers, and templates used by Tekt
 - Exception chaining: always use `raise ... from e`. All exception paths should be handled explicitly.
 - File-based credentials via mounted secrets, not bare env vars for secrets.
 - Retry with exponential backoff: use `retry.retry_with_exponential_backoff()` from helpers.
+- For Python tasks that perform externally visible writes or submit mutable remote requests, record retry safety at the first external mutation boundary; do not instrument read-only, local-only, or no-op paths.
 - HTTP requests: use `http_client.get_text()` from helpers (retries, 429/404 backoff built in).
 - Tekton result files: use `tekton.result_paths_from_env()` to read env var paths, `tekton.CheckStepError` for step failures.
 - Cross-cutting helpers go in `scripts/python/helpers/`; task scripts go in `scripts/python/tasks/`.

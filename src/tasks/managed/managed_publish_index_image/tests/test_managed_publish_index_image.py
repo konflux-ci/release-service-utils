@@ -4,18 +4,23 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 import json
+from pathlib import Path
 import re
 import sys
 
 import pytest
 from unittest import mock
 
+from release_service_utils.helpers import retry_safety
 from release_service_utils.tasks.managed import managed_publish_index_image
 from release_service_utils.tasks.managed.managed_publish_index_image import (
     managed_publish_index_image as mpi_module,
 )
 
 _create_ir_wrapper = mpi_module._create_ir_wrapper
+cleanup_existing_requests_for_pipeline_run = (
+    mpi_module.cleanup_existing_requests_for_pipeline_run
+)
 format_seconds = mpi_module.format_seconds
 make_parser = mpi_module.make_parser
 main = mpi_module.main
@@ -210,12 +215,14 @@ def test_main(
     data_file,
     results_file,
     fix_cleanup_existing_requests,
-    fix_spawn_internal_request,
     fix_wait_ok,
     fix_fetch_results_ok,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Test main function with successful pipeline execution."""
+    retry_safety_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
     monkeypatch.setattr(
         sys,
         "argv",
@@ -239,19 +246,27 @@ def test_main(
             "INFO",
         ],
     )
-    assert main() == 0
+    with mock.patch.object(mpi_module, "_create_internal_request", return_value="publish-ok"):
+        assert main() == 0
+
+    report = retry_safety.load_result(retry_safety_path)
+    assert not report.is_safe_to_retry
+    assert not report.unsafe_operation_in_progress
+    assert report.unsafe_operations_completed == 4
 
 
 def test_main_failed(
     data_file,
     results_file,
     fix_cleanup_existing_requests,
-    fix_spawn_internal_request,
     fix_wait_failed,
     fix_fetch_results_error,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Test main function when pipeline execution fails."""
+    retry_safety_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
     monkeypatch.setattr(
         sys,
         "argv",
@@ -275,7 +290,12 @@ def test_main_failed(
             "INFO",
         ],
     )
-    assert main() == 1
+    with mock.patch.object(mpi_module, "_create_internal_request", return_value="publish-ok"):
+        assert main() == 1
+    report = retry_safety.load_result(retry_safety_path)
+    assert not report.is_safe_to_retry
+    assert not report.unsafe_operation_in_progress
+    assert report.unsafe_operations_completed == 4
 
 
 def test_main_exception(
@@ -283,9 +303,12 @@ def test_main_exception(
     results_file,
     fix_cleanup_existing_requests,
     fix_spawn_internal_request,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Test main function when create_internal_request raises an exception."""
+    retry_safety_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
     with mock.patch.object(
         managed_publish_index_image.managed_publish_index_image,
         "create_internal_request",
@@ -326,6 +349,7 @@ def test_main_exception(
             match=re.escape("Failed to get internal request"),
         ):
             main()
+    assert retry_safety.load_result(retry_safety_path).is_safe_to_retry
 
 
 class TestCreateIrWrapper:
@@ -359,6 +383,7 @@ class TestCreateIrWrapper:
                 labels=labels,
                 task_timeout="1h",
                 pipeline_timeout="2h",
+                retry_safety_recorder=retry_safety.RetrySafetyRecorder.disabled(),
             )
 
             assert result == "test-request-id"
@@ -403,6 +428,7 @@ class TestCreateIrWrapper:
                 labels=labels,
                 task_timeout="1h",
                 pipeline_timeout="2h",
+                retry_safety_recorder=retry_safety.RetrySafetyRecorder.disabled(),
             )
 
             assert result == "test-request-id"
@@ -442,6 +468,7 @@ class TestCreateIrWrapper:
                 labels=labels,
                 task_timeout="1h",
                 pipeline_timeout="2h",
+                retry_safety_recorder=retry_safety.RetrySafetyRecorder.disabled(),
             )
 
             assert result == "test-request-id"
@@ -457,6 +484,44 @@ class TestCreateIrWrapper:
                 service_account=None,
             )
             mock_create_ir.assert_called_once_with({"test": "payload"})
+
+
+def test_cleanup_existing_requests_for_pipeline_run_noops_when_nothing_deleted() -> None:
+    """Pass the recorder through to shared cleanup."""
+    recorder = retry_safety.RetrySafetyRecorder.disabled()
+
+    with mock.patch.object(mpi_module, "_cleanup_existing_requests") as cleanup_requests:
+        cleanup_existing_requests_for_pipeline_run(
+            pipeline_run_id="run-123",
+            retry_safety_recorder=recorder,
+        )
+
+    cleanup_requests.assert_called_once_with(
+        pipeline="publish-index-image-pipeline",
+        labels={
+            "internal-services.appstudio.openshift.io/pipelinerun-uid": "run-123",
+        },
+        retry_safety_recorder=recorder,
+    )
+
+
+def test_cleanup_existing_requests_for_pipeline_run_records_deleted_requests() -> None:
+    """Use shared cleanup for retry-safety-aware deletion."""
+    recorder = retry_safety.RetrySafetyRecorder.disabled()
+
+    with mock.patch.object(mpi_module, "_cleanup_existing_requests") as cleanup_requests:
+        cleanup_existing_requests_for_pipeline_run(
+            pipeline_run_id="run-123",
+            retry_safety_recorder=recorder,
+        )
+
+    cleanup_requests.assert_called_once_with(
+        pipeline="publish-index-image-pipeline",
+        labels={
+            "internal-services.appstudio.openshift.io/pipelinerun-uid": "run-123",
+        },
+        retry_safety_recorder=recorder,
+    )
 
 
 class TestMainEdgeCases:

@@ -11,6 +11,7 @@ import pytest
 
 from kubernetes.client import ApiException
 
+from release_service_utils.helpers import retry_safety
 from release_service_utils.helpers.internal_request import internal_request as ir_module
 from release_service_utils.helpers import retry
 from release_service_utils.helpers.internal_request import (
@@ -164,6 +165,69 @@ def test_cleanup_existing_requests_deletes_matching_irs(k8s_api: mock.MagicMock)
     del_call = k8s_api.delete_namespaced_custom_object.call_args
     assert del_call.kwargs["name"] == "old-ir-1"
     assert del_call.kwargs["namespace"] == "test-ns"
+
+
+def test_cleanup_existing_requests_records_successful_deletes(
+    k8s_api: mock.MagicMock,
+) -> None:
+    """Record retry safety only for InternalRequests actually deleted."""
+    recorder = retry_safety.RetrySafetyRecorder.disabled()
+    k8s_api.list_namespaced_custom_object.return_value = {
+        "items": [
+            {"metadata": {"name": "old-ir-1"}},
+            {"metadata": {"name": "old-ir-2"}},
+        ],
+    }
+    k8s_api.get_namespaced_custom_object.side_effect = [
+        ApiException(status=404),
+        ApiException(status=404),
+    ]
+
+    with mock.patch.object(ir_module.time, "sleep"):
+        ir_module.cleanup_existing_requests(
+            pipeline="create-advisory",
+            labels={ir_module.PIPELINERUN_UID_LABEL: "uid-123"},
+            k8s_api=k8s_api,
+            retry_safety_recorder=recorder,
+        )
+
+    assert recorder.report.is_safe_to_retry is False
+    assert recorder.report.unsafe_operation_in_progress is False
+    assert recorder.report.unsafe_operations_completed == 2
+    assert recorder.report.summary == (
+        "Cancelled a prior InternalRequest whose external write status is uncertain."
+    )
+    assert recorder.report.details == {
+        "internal_request_name": "old-ir-2",
+        "pipeline": "create-advisory",
+        "pipeline_run_id": "uid-123",
+    }
+
+
+def test_cleanup_existing_requests_leaves_started_marker_on_delete_failure(
+    k8s_api: mock.MagicMock,
+) -> None:
+    """Leave cleanup marked in progress when deletion fails after it starts."""
+    recorder = retry_safety.RetrySafetyRecorder.disabled()
+    k8s_api.list_namespaced_custom_object.return_value = {
+        "items": [{"metadata": {"name": "old-ir-1"}}],
+    }
+    k8s_api.delete_namespaced_custom_object.side_effect = RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        ir_module.cleanup_existing_requests(
+            pipeline="create-advisory",
+            labels={ir_module.PIPELINERUN_UID_LABEL: "uid-123"},
+            k8s_api=k8s_api,
+            retry_safety_recorder=recorder,
+        )
+
+    assert recorder.report.is_safe_to_retry is False
+    assert recorder.report.unsafe_operation_in_progress is True
+    assert recorder.report.unsafe_operations_completed == 0
+    assert recorder.report.summary == (
+        "Found a prior InternalRequest that may already have mutated external state."
+    )
 
 
 def test_cleanup_existing_requests_skips_without_pipelinerun_uid(

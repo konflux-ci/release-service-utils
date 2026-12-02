@@ -9,7 +9,7 @@ from unittest import mock
 
 import pytest
 
-from release_service_utils.helpers import iib
+from release_service_utils.helpers import iib, retry_safety
 from release_service_utils.helpers.internal_request import InternalRequestWaitError
 from release_service_utils.tasks.managed.add_fbc_contribution import (
     add_fbc_contribution as afc,
@@ -553,6 +553,8 @@ class TestExecuteBatch:
 
     def test_successful_batch_execution(self, tmp_path: Path, monkeypatch: Any) -> None:
         """Batch executes successfully and returns result."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         config = make_config(tmp_path)
         group = OCPGroup(
             ocp_version="4.12",
@@ -589,9 +591,15 @@ class TestExecuteBatch:
         assert batch_result.index_image == "quay.io/iib:01"
         mock_create.assert_called_once()
         mock_fetch.assert_called_once_with("test-ir")
+        report = retry_safety.load_result(retry_safety_path)
+        assert not report.is_safe_to_retry
+        assert not report.unsafe_operation_in_progress
+        assert report.unsafe_operations_completed == 1
 
     def test_failed_batch_execution(self, tmp_path: Path, monkeypatch: Any) -> None:
         """Batch failure is handled correctly."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         config = make_config(tmp_path)
         group = OCPGroup(
             ocp_version="4.12",
@@ -615,6 +623,10 @@ class TestExecuteBatch:
 
         assert batch_result.success is False
         assert "IIB error" in batch_result.error_message
+        report = retry_safety.load_result(retry_safety_path)
+        assert not report.is_safe_to_retry
+        assert report.unsafe_operation_in_progress
+        assert report.unsafe_operations_completed == 0
 
     def test_nonzero_exit_code_in_results(self, tmp_path: Path, monkeypatch: Any) -> None:
         """InternalRequest with non-zero exitCode is treated as failure."""
