@@ -12,6 +12,7 @@ from unittest import mock
 
 import pytest
 
+from release_service_utils.helpers import retry_safety
 from release_service_utils.tasks.managed.sign_oot_kmods import sign_oot_kmods as sign
 
 SIGN_KEY = "super-secret-key"
@@ -300,6 +301,8 @@ def test_one_architecture_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A single architecture subdirectory is signed and packed."""
+    retry_safety_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
     data_dir = tmp_path / "data"
     modules = {"mod.ko": b"MODULE", "drivers/nested.ko": b"NESTED"}
     arch = _arch_dir(data_dir, "x86_64", modules, envfile="ARCH=x86_64\n")
@@ -325,6 +328,9 @@ def test_one_architecture_directory(
     assert stdin_scripts
     assert SIGN_KEY in stdin_scripts[0]
     assert "set -x" not in stdin_scripts[0]
+    report = retry_safety.load_result(retry_safety_path)
+    assert not report.is_safe_to_retry
+    assert report.unsafe_operations_completed == 1
 
 
 def test_two_architecture_directories_without_arch_count(
@@ -500,6 +506,8 @@ def test_signing_failure_still_cleans_remote_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A remote signing failure still removes the TaskRun directory."""
+    retry_safety_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
     data_dir = tmp_path / "data"
     arch = _arch_dir(data_dir, "x86_64", {"mod.ko": b"MODULE"}, envfile="KEEP\n")
     remote = Remote()
@@ -514,11 +522,12 @@ def test_signing_failure_still_cleans_remote_directory(
         "rm -rf" in command and TASK_UID in command for command in _ssh_commands(remote)
     )
     _assert_no_archive(data_dir)
+    report = retry_safety.load_result(retry_safety_path)
+    assert not report.is_safe_to_retry
+    assert report.unsafe_operation_in_progress
 
 
-def test_cleanup_failure_is_logged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_cleanup_failure_is_logged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed remote cleanup does not fail a successful signing run."""
     data_dir = tmp_path / "data"
     _arch_dir(data_dir, "x86_64", {"mod.ko": b"MODULE"})
@@ -531,9 +540,10 @@ def test_cleanup_failure_is_logged(
             raise sign.gssapi_ssh.SSHConnectionError("cleanup failed")
         return remote(argv, stdin=stdin, max_attempts=max_attempts)
 
-    with caplog.at_level(logging.WARNING, logger="release"):
+    with mock.patch.object(sign.logger, "warning") as warning:
         _run(tmp_path, monkeypatch, remote, data_dir=data_dir, runner=flaky)
-    assert "Remote cleanup failed" in caplog.text
+
+    assert warning.call_args.args[0] == "Remote cleanup failed: %s"
     arch = _unpack_archive(data_dir) / "x86_64"
     assert (arch / "mod.ko").read_bytes().startswith(b"SIGNED:")
 

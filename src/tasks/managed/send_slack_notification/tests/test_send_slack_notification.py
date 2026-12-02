@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 import requests
 
+from release_service_utils.helpers import retry_safety
 from release_service_utils.tasks.managed.send_slack_notification import send_slack_notification
 from release_service_utils.tasks.managed.collect_slack_notification_params import (
     ReleaseMetadata,
@@ -79,12 +80,15 @@ def test_post_slack_webhook_posts_json_body() -> None:
     post.return_value.raise_for_status.assert_called_once_with()
 
 
-def test_run_skips_when_message_empty(tmp_path: Path) -> None:
+def test_run_skips_when_message_empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Do not call Slack when the message is empty."""
+    result_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(result_path))
     with mock.patch(f"{TASK}.post_slack_webhook") as post:
         send_slack_notification.run("", "my-key", "Succeeded", tmp_path)
 
     post.assert_not_called()
+    assert retry_safety.load_result(result_path).is_safe_to_retry
 
 
 def test_run_skips_when_key_name_empty(tmp_path: Path) -> None:
@@ -126,23 +130,36 @@ def test_run_rejects_absolute_key_name(tmp_path: Path) -> None:
         )
 
 
-def test_run_posts_substituted_message(tmp_path: Path) -> None:
+@pytest.mark.parametrize("post_fails", [False, True])
+def test_run_posts_substituted_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, post_fails: bool
+) -> None:
     """Read the webhook URL from the secret mount and post the final message."""
     secret_mount = tmp_path / "secrets"
     secret_mount.mkdir()
     (secret_mount / "my-team").write_text("ABCDEF", encoding="utf-8")
+    result_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(result_path))
 
-    with mock.patch(f"{TASK}.post_slack_webhook") as post:
-        send_slack_notification.run(
-            "{ @@CIRCLE_TYPE@@ @@STATUS_TEXT@@ }",
-            "my-team",
-            "Succeeded",
-            secret_mount,
-        )
+    with mock.patch(
+        f"{TASK}.post_slack_webhook",
+        side_effect=requests.ReadTimeout("response lost") if post_fails else None,
+    ) as post:
+        args = ("{ @@CIRCLE_TYPE@@ @@STATUS_TEXT@@ }", "my-team", "Succeeded", secret_mount)
+        if post_fails:
+            with pytest.raises(requests.ReadTimeout, match="response lost"):
+                send_slack_notification.run(*args)
+        else:
+            send_slack_notification.run(*args)
 
     posted_message = post.call_args.args[1]
     assert "large_green_circle" in posted_message
     assert "Succeeded" in posted_message
+    report = retry_safety.load_result(result_path)
+    assert not report.is_safe_to_retry
+    assert report.unsafe_operation_in_progress == post_fails
+    assert report.unsafe_operations_completed == (0 if post_fails else 1)
+    assert "ABCDEF" not in result_path.read_text(encoding="utf-8")
 
 
 def test_run_posts_valid_json_block_kit_message(tmp_path: Path) -> None:

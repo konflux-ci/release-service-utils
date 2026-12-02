@@ -261,7 +261,12 @@ def gitlab_create_mr(
         )
     except (GitlabError, ValueError) as e:
         raise tekton.CheckStepError("creating GitLab merge request", e) from e
-    result = json.dumps({"merge_request": merge_request.web_url})
+    result = json.dumps(
+        {
+            "merge_request": merge_request.web_url,
+            "merge_request_write_performed": True,
+        }
+    )
     if close_after:
         logger.info(
             "Closing e2e file-updates merge request %s and deleting branch %s",
@@ -736,6 +741,7 @@ def find_existing_mr_with_same_diff(
             return json.dumps(
                 {
                     "merge_request": mr_url,
+                    "merge_request_write_performed": close_after,
                     "str": message,
                 }
             )

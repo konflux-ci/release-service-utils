@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from release_service_utils.helpers import file, tekton
+from release_service_utils.helpers import file, retry_safety, tekton
 from release_service_utils.helpers.internal_request import (
     PIPELINERUN_UID_LABEL,
     TASK_GROUP_LABEL,
@@ -188,12 +188,12 @@ def _create_file_update_request(
     return ir_name
 
 
-def _merge_request_from_build_info(build_info: str) -> str | None:
-    """Return a merge request URL from a successful file-updates result.
+def _merge_request_from_build_info(build_info: str) -> tuple[str, bool] | None:
+    """Return merge-request details from a successful file-updates result.
 
     Accept a standalone ``{"merge_request": url}`` object or that same object
-    embedded in text. Return None for the explicit no-change message and when
-    no merge request URL can be parsed.
+    embedded in text. Return ``None`` for the explicit no-change message and
+    when no merge request URL can be parsed.
     """
     text = build_info.strip()
     if text == _NO_CHANGE_MESSAGE:
@@ -213,7 +213,10 @@ def _merge_request_from_build_info(build_info: str) -> str | None:
         if isinstance(parsed, dict):
             merge_request = parsed.get("merge_request")
             if isinstance(merge_request, str) and merge_request.strip():
-                return merge_request.strip()
+                write_performed = parsed.get("merge_request_write_performed")
+                if isinstance(write_performed, bool):
+                    return merge_request.strip(), write_performed
+                return merge_request.strip(), True
         start = brace + 1
 
 
@@ -264,11 +267,12 @@ def _error_after_failed_wait(
     return FileUpdatesError(str(wait_error))
 
 
-def _process_ir_results(ir_name: str) -> str | None:
+def _process_ir_results(ir_name: str) -> tuple[str | None, bool]:
     """Fetch and process InternalRequest results.
 
-    Return the merge request URL on success, or None only for the explicit
-    no-change message. Raise FileUpdatesError when the request failed or a
+    Return merge-request details on success. The result distinguishes between
+    successful runs that performed a remote write and ones that only reused an
+    existing merge request. Raise FileUpdatesError when the request failed or a
     success result has no merge request URL.
     """
     results = fetch_results(ir_name)
@@ -288,11 +292,11 @@ def _process_ir_results(ir_name: str) -> str | None:
         json_build_info = str(json_build_info)
     merge_request = _merge_request_from_build_info(json_build_info)
     if merge_request:
-        logger.info("MR Created: %s", merge_request)
+        logger.info("MR Result: %s", merge_request[0])
         return merge_request
     if json_build_info.strip() == _NO_CHANGE_MESSAGE:
         logger.info("No file changes for InternalRequest %s", ir_name)
-        return None
+        return None, False
     raise FileUpdatesError(
         f"InternalRequest {ir_name} succeeded without a merge request URL: {json_build_info}"
     )
@@ -356,6 +360,7 @@ def run(
     4. Write merge request URLs to results
     """
     # Load snapshot and get componentGroup
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     snapshot_file = file.resolve_path_under_base(data_dir, snapshot_path)
     snapshot_data = file.load_json_dict(snapshot_file)
     component_group = _as_text(snapshot_data.get("componentGroup"))
@@ -385,8 +390,17 @@ def run(
 
         # Generate a unique request ID
         request_id = os.urandom(12).hex()
+        retry_details = {
+            "repo": item.repo,
+            "upstream_repo": item.upstream_repo,
+            "request_id": request_id,
+        }
 
         try:
+            retry_safety_recorder.mark_unsafe_operation_started(
+                "Started submitting file update request",
+                details=retry_details,
+            )
             ir_name = _create_file_update_request(
                 item=item,
                 component_group=component_group,
@@ -400,12 +414,32 @@ def run(
                 pipeline_name=pipeline_name,
             )
 
-            mr_url = _process_ir_results(ir_name)
+            merge_request_result = _process_ir_results(ir_name)
+            if isinstance(merge_request_result, tuple):
+                mr_url, write_performed = merge_request_result
+            else:
+                mr_url = merge_request_result
+                write_performed = mr_url is not None
             if mr_url:
+                if write_performed:
+                    retry_safety_recorder.mark_unsafe_operation_completed(
+                        "Submitted file update request that performed a merge request write",
+                        details={**retry_details, "merge_request": mr_url},
+                    )
+                else:
+                    retry_safety_recorder.mark_unsafe_operation_not_performed(
+                        "File update request reused an existing merge request",
+                        details={**retry_details, "merge_request": mr_url},
+                    )
                 with merge_request_url_result_path.open("a", encoding="utf-8") as f:
                     f.write(f"{mr_url}\n")
                 results_json["merge_requests"].append({"url": mr_url})
                 _write_results_json(results_file, results_json)
+            else:
+                retry_safety_recorder.mark_unsafe_operation_not_performed(
+                    "File update request found no changes to submit",
+                    details=retry_details,
+                )
 
         except InternalRequestWaitError as e:
             # create(sync=True) raises before results are read. Report a task

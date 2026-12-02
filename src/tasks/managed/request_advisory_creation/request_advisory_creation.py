@@ -18,6 +18,7 @@ from release_service_utils.helpers import advisory_data
 from release_service_utils.helpers import file
 from release_service_utils.helpers import internal_request
 from release_service_utils.helpers import release_notes_purl
+from release_service_utils.helpers import retry_safety
 from release_service_utils.helpers import tekton
 from release_service_utils.helpers.logger import logger
 
@@ -264,6 +265,7 @@ def _write_task_results(
 
 def run_request_advisory_creation(params: TaskParams) -> None:
     """Update PURLs, submit the InternalRequest, and write Tekton results."""
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     data_file = params.data_dir / params.data_path
     # Populate releaseNotes PURLs from the checksum_map OCI artifact when applicable.
     # Pass the snapshot so disk-image staged.files use substituted filenames (not
@@ -301,7 +303,16 @@ def run_request_advisory_creation(params: TaskParams) -> None:
     )
     # InternalRequest param is gzip+base64 advisory JSON for the create-advisory pipeline.
     advisory_json = advisory_data.encode_advisory_param(advisory_data_dict)
+    retry_details = {
+        "pipeline": params.request_pipeline,
+        "component_group": component_group,
+    }
+    sync = _sync_from_param(params.synchronously)
 
+    retry_safety_recorder.mark_unsafe_operation_started(
+        "Started submitting advisory creation request",
+        details=retry_details,
+    )
     internal_request_name = _create_internal_request(
         params,
         component_group=component_group,
@@ -312,7 +323,17 @@ def run_request_advisory_creation(params: TaskParams) -> None:
         advisory_secret_name=advisory_secret_name,
         errata_secret_name=errata_secret_name,
     )
+    if sync:
+        retry_safety_recorder.mark_unsafe_operation_completed(
+            "Submitted advisory creation request",
+            details=retry_details,
+        )
     results = internal_request.fetch_results(internal_request_name)
+    if not sync:
+        retry_safety_recorder.mark_unsafe_operation_completed(
+            "Completed advisory creation request",
+            details=retry_details,
+        )
     _write_task_results(params, results)
 
 

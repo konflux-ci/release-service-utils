@@ -19,6 +19,7 @@ from release_service_utils.helpers import (
     file,
     internal_request,
     kubectl,
+    retry_safety,
     tekton,
 )
 from release_service_utils.helpers import snapshot as snapshot_helper
@@ -120,6 +121,7 @@ def run(
     checksum_map_path: Path,
 ) -> None:
     """Orchestrate the push-artifacts-to-cdn workflow."""
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     snapshot = prepare_snapshot(data_dir / snapshot_path)
     data = file.load_json_dict(data_dir / data_path)
     release = file.load_json_dict(data_dir / release_path)
@@ -139,6 +141,8 @@ def run(
     snapshot_json = json.dumps(snapshot, separators=(",", ":"))
 
     logger.info("Creating InternalRequest to push artifacts...")
+    # A synchronous request can start publishing before creation returns.
+    retry_safety_recorder.mark_unsafe_operation_started("Started publishing artifacts to CDN")
     try:
         ir_name = internal_request.create(
             "push-artifacts-to-cdn",
@@ -164,6 +168,7 @@ def run(
             task_timeout=_IR_TASK_TIMEOUT,
             finally_timeout=_IR_FINALLY_TIMEOUT,
         )
+        retry_safety_recorder.mark_unsafe_operation_completed("Published artifacts to CDN")
     except internal_request.InternalRequestWaitError as err:
         raise RuntimeError(str(err)) from err
     logger.info("done (%s)", ir_name)

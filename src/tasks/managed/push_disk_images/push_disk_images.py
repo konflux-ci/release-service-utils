@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from release_service_utils.helpers import cdn, file, internal_request, tekton
+from release_service_utils.helpers import cdn, file, internal_request, retry_safety, tekton
 from release_service_utils.helpers import snapshot as snapshot_helper
 from release_service_utils.helpers.internal_request.internal_request import (
     PIPELINERUN_UID_LABEL,
@@ -83,6 +83,7 @@ def run(
     task_git_revision: str,
 ) -> None:
     """Orchestrate the push-disk-images workflow."""
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     snapshot = prepare_snapshot(data_dir / snapshot_path)
     data = file.load_json_dict(data_dir / data_path)
 
@@ -95,6 +96,10 @@ def run(
     snapshot_json = json.dumps(snapshot, separators=(",", ":"))
 
     logger.info("Creating InternalRequest to push disk images...")
+    # A synchronous request can start publishing before creation returns.
+    retry_safety_recorder.mark_unsafe_operation_started(
+        "Started publishing disk images to CDN"
+    )
     try:
         ir_name = internal_request.create(
             "push-disk-images",
@@ -117,6 +122,7 @@ def run(
             task_timeout=_IR_TASK_TIMEOUT,
             finally_timeout=_IR_FINALLY_TIMEOUT,
         )
+        retry_safety_recorder.mark_unsafe_operation_completed("Published disk images to CDN")
     except internal_request.InternalRequestWaitError as err:
         raise RuntimeError(str(err)) from err
     logger.info("done (%s)", ir_name)
