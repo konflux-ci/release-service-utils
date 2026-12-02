@@ -17,7 +17,13 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from release_service_utils.helpers import authentication, file, gssapi_ssh, tekton
+from release_service_utils.helpers import (
+    authentication,
+    file,
+    gssapi_ssh,
+    retry_safety,
+    tekton,
+)
 from release_service_utils.helpers.logger import logger
 
 PROG = "sign_oot_kmods.py"
@@ -214,6 +220,7 @@ def transfer_and_sign(
     arch_label: str,
     sign_key: str,
     signing_author: str,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
 ) -> SignResult:
     """Upload ``.ko`` files, sign them remotely, and extract the signed tarball."""
     remote_dir = gssapi_ssh.remote_shell_path(task_run_uid, *remote_parts)
@@ -242,7 +249,15 @@ def transfer_and_sign(
         signing_author=signing_author,
         remote_dir=remote_dir,
     )
+    retry_safety_recorder.mark_unsafe_operation_started(
+        "Started signing kernel modules",
+        details={"architecture": arch_label},
+    )
     gssapi_ssh.run_ssh(["ssh", *options, target, "bash -s"], stdin=script)
+    retry_safety_recorder.mark_unsafe_operation_completed(
+        "Signed kernel modules",
+        details={"architecture": arch_label},
+    )
 
     create_command = (
         f"cd {remote_dir} && find . -name '*.ko' -type f | "
@@ -322,6 +337,7 @@ def sign_tree(
     task_run_uid: str,
     sign_key: str,
     signing_author: str,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
 ) -> SignResult:
     """Sign ``.ko`` files in *local_dir* and write checksums."""
     arch_name = local_dir.name
@@ -342,6 +358,7 @@ def sign_tree(
         arch_label=arch_name,
         sign_key=sign_key,
         signing_author=signing_author,
+        retry_safety_recorder=retry_safety_recorder,
     )
     logger.info(
         "Successfully copied back %d signed .ko files for %s",
@@ -369,6 +386,7 @@ def run(
 
     On success the signed tree is replaced with ``signed-kmods.tar.gz``.
     """
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     secret_dir = file.path_from_env_variable("SIGNING_SECRET_DIR", DEFAULT_SIGNING_SECRET_DIR)
     keytab = file.path_from_env_variable("KEYTAB_PATH", DEFAULT_KEYTAB_PATH)
     fingerprint = file.path_from_env_variable("FINGERPRINT_PATH", DEFAULT_FINGERPRINT_PATH)
@@ -402,6 +420,7 @@ def run(
                 task_run_uid=task_run_uid,
                 sign_key=secrets.sign_key,
                 signing_author=signing_author,
+                retry_safety_recorder=retry_safety_recorder,
             )
             if result.signed_count > 0:
                 signed_any = True

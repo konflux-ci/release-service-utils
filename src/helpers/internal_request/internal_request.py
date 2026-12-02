@@ -114,6 +114,7 @@ from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
 
 from release_service_utils.helpers import retry
+from release_service_utils.helpers import retry_safety
 from release_service_utils.helpers.logger import logger
 
 CREATOR_POD_LABEL = "internal-services.appstudio.openshift.io/creator-pod"
@@ -518,6 +519,7 @@ def cleanup_existing_requests(
     labels: Mapping[str, str],
     preserve_same_pod: bool = False,
     k8s_api: k8s_client.CustomObjectsApi | None = None,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder | None = None,
 ) -> None:
     """Delete prior InternalRequests for the same pipeline run and pipeline name.
 
@@ -623,7 +625,17 @@ def cleanup_existing_requests(
 
     for item in to_delete:
         ir_name = item["metadata"]["name"]
+        details = {
+            "internal_request_name": ir_name,
+            "pipeline": pipeline,
+            "pipeline_run_id": pipelinerun_uid,
+        }
         logger.info("Deleting InternalRequest %s", ir_name)
+        if retry_safety_recorder is not None:
+            retry_safety_recorder.mark_unsafe_operation_started(
+                "Found a prior InternalRequest that may already have mutated external state.",
+                details=details,
+            )
         try:
             k8s_api.delete_namespaced_custom_object(
                 group=_IR_GROUP,
@@ -635,9 +647,22 @@ def cleanup_existing_requests(
         except k8s_client.ApiException as exc:
             if exc.status == 404:
                 logger.info("InternalRequest %s already deleted", ir_name)
+                if retry_safety_recorder is not None:
+                    retry_safety_recorder.mark_unsafe_operation_completed(
+                        (
+                            "Cancelled a prior InternalRequest whose external write "
+                            "status is uncertain."
+                        ),
+                        details=details,
+                    )
                 continue
             raise
         _wait_for_deletion(ir_name, namespace, k8s_api)
+        if retry_safety_recorder is not None:
+            retry_safety_recorder.mark_unsafe_operation_completed(
+                "Cancelled a prior InternalRequest whose external write status is uncertain.",
+                details=details,
+            )
         logger.info("Deleted InternalRequest %s", ir_name)
 
     logger.info(

@@ -9,6 +9,7 @@ from pathlib import Path
 import requests
 
 from release_service_utils.helpers import file
+from release_service_utils.helpers import retry_safety
 from release_service_utils.helpers.logger import logger
 
 DEFAULT_SECRET_MOUNT = "/etc/secrets"
@@ -50,6 +51,7 @@ def run(
     secret_mount: Path,
 ) -> None:
     """Send *message* to Slack when configuration and secrets are present."""
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     tasks_status = tasks_status.strip()
 
     if not message:
@@ -83,7 +85,9 @@ def run(
     final_message = substitute_message_placeholders(message, tasks_status)
 
     logger.info("Posting Slack notification via webhook")
+    retry_safety_recorder.mark_unsafe_operation_started("Started sending Slack notification")
     post_slack_webhook(webhook_url, final_message)
+    retry_safety_recorder.mark_unsafe_operation_completed("Sent Slack notification")
 
 
 def main() -> int:

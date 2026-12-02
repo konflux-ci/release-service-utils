@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from release_service_utils.helpers import retry_safety
 from release_service_utils.tasks.managed.direct_sign_index_image import (
     collect_fbc_signing_items,
     main,
@@ -428,9 +429,13 @@ def _base_argv(
     return argv
 
 
-def test_main_happy_path_writes_batches_and_submits(tmp_path) -> None:
-    """Main writes batch files and calls submit_batches."""
+def test_main_happy_path_writes_batches_and_submits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Main writes batch files and records signing request submission."""
     fbc_path, data_path, output_dir = _setup_main_fixtures(tmp_path)
+    retry_safety_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
 
     item = SigningItem(
         "registry.redhat.io/redhat/fbc-target-index:v4.23",
@@ -442,7 +447,11 @@ def test_main_happy_path_writes_batches_and_submits(tmp_path) -> None:
         patch(f"{TASK}.get_configmap", return_value=CONFIGMAP),
         patch(f"{TASK}.collect_fbc_signing_items", return_value=[item]),
         patch(f"{TASK}.filter_already_signed", return_value=[item]),
-        patch(f"{TASK}.submit_batches") as mock_submit,
+        patch(
+            "release_service_utils.tasks.managed.rh_direct_sign_image."
+            "rh_direct_sign_image.create_internal_request",
+            return_value="sign-request",
+        ) as mock_create,
         patch("sys.argv", _base_argv(fbc_path, data_path, output_dir)),
     ):
         exit_code = main()
@@ -450,15 +459,22 @@ def test_main_happy_path_writes_batches_and_submits(tmp_path) -> None:
     assert exit_code == 0
     batch_files = list(output_dir.glob("batch_*.txt"))
     assert len(batch_files) == 1
-    mock_submit.assert_called_once()
-    assert mock_submit.call_args.args[0] == output_dir
+    mock_create.assert_called_once()
+    report = retry_safety.load_result(retry_safety_path)
+    assert not report.is_safe_to_retry
+    assert not report.unsafe_operation_in_progress
+    assert report.unsafe_operations_completed == 1
 
 
-def test_main_no_candidates_returns_0_without_submitting(tmp_path) -> None:
+def test_main_no_candidates_returns_0_without_submitting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Main returns 0 and skips submission when no signing candidates are found."""
     fbc_path, data_path, output_dir = _setup_main_fixtures(
         tmp_path, fbc_results={"components": []}
     )
+    retry_safety_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
 
     with (
         patch(f"{TASK}.get_configmap", return_value=CONFIGMAP),
@@ -469,6 +485,7 @@ def test_main_no_candidates_returns_0_without_submitting(tmp_path) -> None:
 
     assert exit_code == 0
     mock_submit.assert_not_called()
+    assert not retry_safety_path.exists()
 
 
 def test_main_all_already_signed_returns_0_without_submitting(tmp_path) -> None:
