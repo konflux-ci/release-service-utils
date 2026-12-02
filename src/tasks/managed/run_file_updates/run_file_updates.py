@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from release_service_utils.helpers import file, tekton
+from release_service_utils.helpers import file, retry_safety, tekton
 from release_service_utils.helpers.internal_request import (
     PIPELINERUN_UID_LABEL,
     TASK_GROUP_LABEL,
@@ -356,6 +356,7 @@ def run(
     4. Write merge request URLs to results
     """
     # Load snapshot and get componentGroup
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     snapshot_file = file.resolve_path_under_base(data_dir, snapshot_path)
     snapshot_data = file.load_json_dict(snapshot_file)
     component_group = _as_text(snapshot_data.get("componentGroup"))
@@ -385,8 +386,17 @@ def run(
 
         # Generate a unique request ID
         request_id = os.urandom(12).hex()
+        retry_details = {
+            "repo": item.repo,
+            "upstream_repo": item.upstream_repo,
+            "request_id": request_id,
+        }
 
         try:
+            retry_safety_recorder.mark_unsafe_operation_started(
+                "Started submitting file update request",
+                details=retry_details,
+            )
             ir_name = _create_file_update_request(
                 item=item,
                 component_group=component_group,
@@ -402,10 +412,19 @@ def run(
 
             mr_url = _process_ir_results(ir_name)
             if mr_url:
+                retry_safety_recorder.mark_unsafe_operation_completed(
+                    "Submitted file update request that created a merge request",
+                    details={**retry_details, "merge_request": mr_url},
+                )
                 with merge_request_url_result_path.open("a", encoding="utf-8") as f:
                     f.write(f"{mr_url}\n")
                 results_json["merge_requests"].append({"url": mr_url})
                 _write_results_json(results_file, results_json)
+            else:
+                retry_safety_recorder.mark_unsafe_operation_not_performed(
+                    "File update request found no changes to submit",
+                    details=retry_details,
+                )
 
         except InternalRequestWaitError as e:
             # create(sync=True) raises before results are read. Report a task

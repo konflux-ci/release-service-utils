@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from release_service_utils.helpers import retry_safety
 
 from release_service_utils.tasks.managed.push_artifacts_to_cdn import (
     extract_artifact_files,
@@ -325,9 +326,15 @@ class TestRun:
     @patch(f"{TASK}.kubectl.get_configmap")
     @patch(f"{TASK}.internal_request")
     def test_run_success(
-        self, mock_ir: MagicMock, mock_get_configmap: MagicMock, tmp_path: Path
+        self,
+        mock_ir: MagicMock,
+        mock_get_configmap: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Test successful run creates IR, writes results, and writes checksum map."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         data_dir, release_path, snap_path, data_path, sub = self._setup_files(tmp_path)
         self._configure_mocks(mock_ir, mock_get_configmap)
         checksum_map_path = data_dir / sub / "checksum_map"
@@ -357,6 +364,9 @@ class TestRun:
         results_file = data_dir / sub / "results" / "push-artifacts-results.json"
         assert json.loads(results_file.read_text())["artifacts"] == ["artifact.tar.gz"]
         assert checksum_map_path.read_text() == "quay.io/checksum-map@sha256:abc"
+        report = retry_safety.load_result(retry_safety_path)
+        assert not report.is_safe_to_retry
+        assert report.unsafe_operations_completed == 1
 
     @patch(f"{TASK}.kubectl.get_configmap")
     @patch(f"{TASK}.internal_request")
@@ -468,9 +478,15 @@ class TestRun:
     @patch(f"{TASK}.kubectl.get_configmap")
     @patch(f"{TASK}.internal_request")
     def test_run_ir_failure_writes_checksum_map_and_raises(
-        self, mock_ir: MagicMock, mock_get_configmap: MagicMock, tmp_path: Path
+        self,
+        mock_ir: MagicMock,
+        mock_get_configmap: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A failed InternalRequest result still writes checksum_map, then raises."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         data_dir, release_path, snap_path, data_path, sub = self._setup_files(tmp_path)
         self._configure_mocks(
             mock_ir,
@@ -494,13 +510,57 @@ class TestRun:
             )
 
         assert checksum_map_path.read_text() == "partial-ref"
+        report = retry_safety.load_result(retry_safety_path)
+        assert not report.is_safe_to_retry
+        assert not report.unsafe_operation_in_progress
+        assert report.unsafe_operations_completed == 1
+
+    @patch(f"{TASK}.kubectl.get_configmap")
+    @patch(f"{TASK}.internal_request")
+    def test_run_fetch_results_error_keeps_completed_unsafe_state(
+        self,
+        mock_ir: MagicMock,
+        mock_get_configmap: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Keep the publish marked completed if fetching results fails afterward."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
+        data_dir, release_path, snap_path, data_path, sub = self._setup_files(tmp_path)
+        self._configure_mocks(mock_ir, mock_get_configmap)
+        mock_ir.fetch_results.side_effect = OSError("fetch failed")
+
+        with pytest.raises(OSError, match="fetch failed"):
+            run(
+                data_dir=data_dir,
+                release_path=release_path,
+                snapshot_path=snap_path,
+                data_path=data_path,
+                pipeline_run_uid="uid-fetch-fail",
+                results_dir_path=f"{sub}/results",
+                task_git_url="https://github.com/test/repo",
+                task_git_revision="main",
+                checksum_map_path=data_dir / sub / "checksum_map",
+            )
+
+        report = retry_safety.load_result(retry_safety_path)
+        assert not report.is_safe_to_retry
+        assert not report.unsafe_operation_in_progress
+        assert report.unsafe_operations_completed == 1
 
     @patch(f"{TASK}.kubectl.get_configmap")
     @patch(f"{TASK}.internal_request")
     def test_run_ir_wait_error(
-        self, mock_ir: MagicMock, mock_get_configmap: MagicMock, tmp_path: Path
+        self,
+        mock_ir: MagicMock,
+        mock_get_configmap: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Test run raises RuntimeError when the IR wait fails."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         data_dir, release_path, snap_path, data_path, sub = self._setup_files(tmp_path)
 
         class MockWaitError(RuntimeError):
@@ -523,13 +583,22 @@ class TestRun:
                 task_git_revision="main",
                 checksum_map_path=data_dir / sub / "checksum_map",
             )
+        report = retry_safety.load_result(retry_safety_path)
+        assert not report.is_safe_to_retry
+        assert report.unsafe_operation_in_progress
 
     @patch(f"{TASK}.kubectl.get_configmap")
     @patch(f"{TASK}.internal_request")
     def test_run_invalid_cdn_env(
-        self, mock_ir: MagicMock, mock_get_configmap: MagicMock, tmp_path: Path
+        self,
+        mock_ir: MagicMock,
+        mock_get_configmap: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Test run raises when cdn.env is invalid."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         data_dir, release_path, snap_path, _, sub = self._setup_files(tmp_path)
         data_file = data_dir / sub / "data.json"
         data_file.write_text(
@@ -549,6 +618,8 @@ class TestRun:
                 task_git_revision="main",
                 checksum_map_path=data_dir / sub / "checksum_map",
             )
+        report = retry_safety.load_result(retry_safety_path)
+        assert report.is_safe_to_retry
 
     @patch(f"{TASK}.kubectl.get_configmap")
     @patch(f"{TASK}.internal_request")

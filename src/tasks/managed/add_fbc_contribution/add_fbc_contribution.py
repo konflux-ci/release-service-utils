@@ -28,7 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from release_service_utils.helpers import file as file_helpers, iib, tekton
+from release_service_utils.helpers import file as file_helpers, iib, retry_safety, tekton
 from release_service_utils.helpers.iib import IIBBuild
 from release_service_utils.helpers.internal_request import (
     InternalRequestWaitError,
@@ -287,8 +287,18 @@ def execute_batch(
         TASK_LABEL: config.task_run_uid,
         PIPELINERUN_LABEL: config.pipeline_run_uid,
     }
+    retry_safety_recorder = retry_safety.shared_recorder(os.environ.get("RESULT_RETRY_SAFETY"))
+    retry_details = {
+        "ocp_version": group.ocp_version,
+        "batch_num": batch_num + 1,
+        "from_index": from_index,
+    }
 
     try:
+        retry_safety_recorder.mark_unsafe_operation_started(
+            "Started submitting FBC contribution request",
+            details=retry_details,
+        )
         request_name = create(
             "update-fbc-catalog",
             params=params,
@@ -299,6 +309,10 @@ def execute_batch(
             pipeline_timeout=pipeline_timeout,
             task_timeout=task_timeout,
             finally_timeout=finally_timeout,
+        )
+        retry_safety_recorder.mark_unsafe_operation_completed(
+            "Submitted FBC contribution request",
+            details=retry_details,
         )
     except InternalRequestWaitError as e:
         logger.error("Batch %d internal request failed: %s", batch_num + 1, e)

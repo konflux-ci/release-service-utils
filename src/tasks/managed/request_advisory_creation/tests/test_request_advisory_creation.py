@@ -12,6 +12,7 @@ import pytest
 
 from release_service_utils.helpers import advisory_data
 from release_service_utils.helpers import internal_request
+from release_service_utils.helpers import retry_safety
 from release_service_utils.tasks.managed import request_advisory_creation
 
 
@@ -156,31 +157,65 @@ def test_run_request_advisory_creation_happy_path(tmp_path: Path) -> None:
     """Submit an InternalRequest and write advisory URLs on success."""
     _write_release_files(tmp_path, advisory_type=None)
     params = _task_params(tmp_path)
+    retry_safety_path = tmp_path / "retry-safety"
     ir_results = {
         "result": "Success",
         "advisory_url": "https://access.redhat.com/errata/RHBA-2025:1111",
         "advisory_internal_url": "https://gitlab.example/advisory",
     }
 
-    with (
-        mock.patch.object(
-            request_advisory_creation.release_notes_purl, "update_artifact_purls"
-        ),
-        mock.patch.object(
-            request_advisory_creation.request_advisory_creation,
-            "_create_internal_request",
-            return_value="create-advisory-abc",
-        ),
-        mock.patch.object(
-            internal_request,
-            "fetch_results",
-            return_value=ir_results,
-        ),
-    ):
-        request_advisory_creation.run_request_advisory_creation(params)
+    with mock.patch.dict("os.environ", {"RESULT_RETRY_SAFETY": str(retry_safety_path)}):
+        with (
+            mock.patch.object(
+                request_advisory_creation.release_notes_purl, "update_artifact_purls"
+            ),
+            mock.patch.object(
+                request_advisory_creation.request_advisory_creation,
+                "_create_internal_request",
+                return_value="create-advisory-abc",
+            ),
+            mock.patch.object(
+                internal_request,
+                "fetch_results",
+                return_value=ir_results,
+            ),
+        ):
+            request_advisory_creation.run_request_advisory_creation(params)
 
     url_text = params.advisory_url_result.read_text(encoding="utf-8")
     assert url_text == ir_results["advisory_url"]
+    report = retry_safety.load_result(retry_safety_path)
+    assert not report.is_safe_to_retry
+    assert not report.unsafe_operation_in_progress
+    assert report.unsafe_operations_completed == 1
+
+
+def test_run_request_advisory_creation_records_wait_failure_as_in_progress(
+    tmp_path: Path,
+) -> None:
+    """Leave advisory creation in progress when the synchronous request wait fails."""
+    _write_release_files(tmp_path, advisory_type=None)
+    params = _task_params(tmp_path)
+    retry_safety_path = tmp_path / "retry-safety"
+
+    with mock.patch.dict("os.environ", {"RESULT_RETRY_SAFETY": str(retry_safety_path)}):
+        with (
+            mock.patch.object(
+                request_advisory_creation.release_notes_purl, "update_artifact_purls"
+            ),
+            mock.patch.object(
+                request_advisory_creation.request_advisory_creation,
+                "_create_internal_request",
+                side_effect=RuntimeError("timed out"),
+            ),
+            pytest.raises(RuntimeError, match="timed out"),
+        ):
+            request_advisory_creation.run_request_advisory_creation(params)
+
+    report = retry_safety.load_result(retry_safety_path)
+    assert not report.is_safe_to_retry
+    assert report.unsafe_operation_in_progress
+    assert report.unsafe_operations_completed == 0
 
 
 def test_encode_advisory_json_matches_decoder() -> None:

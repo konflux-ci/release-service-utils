@@ -11,6 +11,7 @@ from unittest import mock
 
 import pytest
 
+from release_service_utils.helpers import retry_safety
 from release_service_utils.helpers.internal_request import (
     PIPELINERUN_UID_LABEL,
     SPAWN_OVERHEAD_SECONDS,
@@ -396,9 +397,15 @@ class TestRun:
     """Tests for run()."""
 
     def test_single_file_update_success(
-        self, tmp_path: Path, sample_snapshot: dict, sample_rpa_data: dict
+        self,
+        tmp_path: Path,
+        sample_snapshot: dict,
+        sample_rpa_data: dict,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Single file update completes successfully."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         data_dir = tmp_path / "data"
         data_dir.mkdir()
         _write_json(data_dir / "snapshot.json", sample_snapshot)
@@ -433,6 +440,10 @@ class TestRun:
         assert result_path.read_text().strip() == "https://gitlab.com/mr/1"
         results = json.loads((data_dir / "results" / "file-updates-results.json").read_text())
         assert results["merge_requests"][0]["url"] == "https://gitlab.com/mr/1"
+        report = retry_safety.load_result(retry_safety_path)
+        assert not report.is_safe_to_retry
+        assert not report.unsafe_operation_in_progress
+        assert report.unsafe_operations_completed == 1
 
     def test_multiple_file_updates(self, tmp_path: Path, sample_snapshot: dict) -> None:
         """Multiple file updates are processed sequentially."""
@@ -690,9 +701,15 @@ class TestRun:
         mock_create.assert_called_once()
 
     def test_no_change_success_omits_url(
-        self, tmp_path: Path, sample_snapshot: dict, sample_rpa_data: dict
+        self,
+        tmp_path: Path,
+        sample_snapshot: dict,
+        sample_rpa_data: dict,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A no-change success leaves the merge request results empty."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         data_dir = tmp_path / "data"
         data_dir.mkdir()
         _write_json(data_dir / "snapshot.json", sample_snapshot)
@@ -724,6 +741,10 @@ class TestRun:
         assert result_path.read_text() == ""
         written = json.loads((data_dir / "results" / "file-updates-results.json").read_text())
         assert written["merge_requests"] == []
+        report = retry_safety.load_result(retry_safety_path)
+        assert report.is_safe_to_retry
+        assert not report.unsafe_operation_in_progress
+        assert report.unsafe_operations_completed == 0
 
     def _run_sample(
         self,
@@ -753,9 +774,15 @@ class TestRun:
         )
 
     def test_ir_failure_raises_error(
-        self, tmp_path: Path, sample_snapshot: dict, sample_rpa_data: dict
+        self,
+        tmp_path: Path,
+        sample_snapshot: dict,
+        sample_rpa_data: dict,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A wait error without an InternalRequest name preserves that error."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         data_dir = tmp_path / "data"
         data_dir.mkdir()
         _write_json(data_dir / "snapshot.json", sample_snapshot)
@@ -785,6 +812,10 @@ class TestRun:
                     pipeline_name="process-file-updates",
                     merge_request_url_result_path=result_path,
                 )
+        report = retry_safety.load_result(retry_safety_path)
+        assert not report.is_safe_to_retry
+        assert report.unsafe_operation_in_progress
+        assert report.unsafe_operations_completed == 0
 
     def test_wait_failure_reports_task_error_and_diff(
         self,

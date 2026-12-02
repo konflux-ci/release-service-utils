@@ -9,5 +9,6 @@ from .retry_safety import (  # noqa: F401
     RetrySafetyReport,
     initialize_result,
     load_result,
+    shared_recorder,
     write_result,
 )

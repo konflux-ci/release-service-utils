@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from release_service_utils.helpers import retry_safety
 from release_service_utils.tasks.managed.rh_sign_python_wheels import (
     build_slsa_predicate,
     convert_dsse_to_pep740,
@@ -344,7 +345,8 @@ def test_run_cosign_passes_aws_env(tmp_path: Path) -> None:
 # -- _sign_artifact -----------------------------------------------------------
 
 
-def test_sign_artifact_creates_attestation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("rekor_url", [None, "https://rekor.example.com"])
+def test_sign_artifact_creates_attestation(tmp_path: Path, rekor_url: str | None) -> None:
     """Write a PEP 740 attestation file next to the wheel."""
     from release_service_utils.tasks.managed.rh_sign_python_wheels.rh_sign_python_wheels import (  # noqa: E501
         _sign_artifact,
@@ -352,6 +354,7 @@ def test_sign_artifact_creates_attestation(tmp_path: Path) -> None:
 
     wheels_dir = tmp_path / "files"
     wheel = _write_wheel(wheels_dir)
+    recorder = retry_safety.RetrySafetyRecorder.disabled()
 
     with (
         patch(f"{TASK}._run_cosign"),
@@ -363,9 +366,10 @@ def test_sign_artifact_creates_attestation(tmp_path: Path) -> None:
             None,
             "2024-01-01T00:00:00Z",
             "key",
-            None,
+            rekor_url,
             {},
             1,
+            recorder,
         )
 
     att_file = wheels_dir / f"{wheel.name}.attestation"
@@ -373,6 +377,8 @@ def test_sign_artifact_creates_attestation(tmp_path: Path) -> None:
     att = json.loads(att_file.read_text(encoding="utf-8"))
     assert att["version"] == 1
     assert att["envelope"]["statement"] == _DSSE_ENVELOPE["payload"]
+    assert recorder.report.is_safe_to_retry == (rekor_url is None)
+    assert recorder.report.unsafe_operations_completed == int(rekor_url is not None)
 
 
 def test_sign_artifact_cleans_temp_files_on_success(tmp_path: Path) -> None:
@@ -383,6 +389,7 @@ def test_sign_artifact_cleans_temp_files_on_success(tmp_path: Path) -> None:
 
     wheels_dir = tmp_path / "files"
     wheel = _write_wheel(wheels_dir)
+    recorder = retry_safety.RetrySafetyRecorder.disabled()
     created_temps: list[Path] = []
 
     def track_tempfile(prefix: str, data: bytes | None = None) -> Path:
@@ -405,6 +412,7 @@ def test_sign_artifact_cleans_temp_files_on_success(tmp_path: Path) -> None:
             None,
             {},
             1,
+            recorder,
         )
 
     for p in created_temps:
@@ -419,6 +427,7 @@ def test_sign_artifact_cleans_temp_files_on_failure(tmp_path: Path) -> None:
 
     wheels_dir = tmp_path / "files"
     wheel = _write_wheel(wheels_dir)
+    recorder = retry_safety.RetrySafetyRecorder.disabled()
     created_temps: list[Path] = []
 
     def track_tempfile(prefix: str, data: bytes | None = None) -> Path:
@@ -438,13 +447,15 @@ def test_sign_artifact_cleans_temp_files_on_failure(tmp_path: Path) -> None:
                 None,
                 "2024-01-01T00:00:00Z",
                 "key",
-                None,
+                "https://rekor.example.com",
                 {},
                 1,
+                recorder,
             )
 
     for p in created_temps:
         assert not p.exists()
+    assert recorder.report.unsafe_operation_in_progress
 
 
 # -- run ----------------------------------------------------------------------

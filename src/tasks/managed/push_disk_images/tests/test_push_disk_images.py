@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from release_service_utils.helpers import retry_safety
 
 from release_service_utils.tasks.managed.push_disk_images import (
     extract_disk_image_files,
@@ -308,8 +309,12 @@ class TestRun:
         )
 
     @patch(f"{TASK}.internal_request")
-    def test_run_success(self, mock_ir: MagicMock, tmp_path: Path) -> None:
+    def test_run_success(
+        self, mock_ir: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Test successful run creates IR and checks results."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         data_dir, snap_path, data_path, sub = self._setup_files(tmp_path)
         self._configure_mock_ir(mock_ir)
 
@@ -335,6 +340,9 @@ class TestRun:
         assert results_file.exists()
         results_data = json.loads(results_file.read_text())
         assert results_data["disk-image-files"] == ["image.ami"]
+        report = retry_safety.load_result(retry_safety_path)
+        assert not report.is_safe_to_retry
+        assert report.unsafe_operations_completed == 1
 
     @patch(f"{TASK}.internal_request")
     def test_run_production_env(self, mock_ir: MagicMock, tmp_path: Path) -> None:
@@ -379,8 +387,15 @@ class TestRun:
         assert params["pulpSecret"] == "rhsm-pulp-qa-secret"
 
     @patch(f"{TASK}.internal_request")
-    def test_run_ir_failure(self, mock_ir: MagicMock, tmp_path: Path) -> None:
+    def test_run_ir_failure(
+        self,
+        mock_ir: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """Test run raises when IR results indicate failure."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         data_dir, snap_path, data_path, sub = self._setup_files(tmp_path)
         self._configure_mock_ir(
             mock_ir, create_return="fail-ir", fetch_return={"result": "Failure"}
@@ -396,10 +411,48 @@ class TestRun:
                 task_git_url="https://github.com/test/repo",
                 task_git_revision="main",
             )
+        report = retry_safety.load_result(retry_safety_path)
+        assert not report.is_safe_to_retry
+        assert not report.unsafe_operation_in_progress
+        assert report.unsafe_operations_completed == 1
 
     @patch(f"{TASK}.internal_request")
-    def test_run_ir_wait_error(self, mock_ir: MagicMock, tmp_path: Path) -> None:
+    def test_run_fetch_results_error_keeps_completed_unsafe_state(
+        self,
+        mock_ir: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Keep the publish marked completed if fetching results fails afterward."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
+        data_dir, snap_path, data_path, sub = self._setup_files(tmp_path)
+        self._configure_mock_ir(mock_ir)
+        mock_ir.fetch_results.side_effect = OSError("fetch failed")
+
+        with pytest.raises(OSError, match="fetch failed"):
+            run(
+                data_dir=data_dir,
+                snapshot_path=snap_path,
+                data_path=data_path,
+                pipeline_run_uid="uid-fetch-fail",
+                results_dir_path=f"{sub}/results",
+                task_git_url="https://github.com/test/repo",
+                task_git_revision="main",
+            )
+
+        report = retry_safety.load_result(retry_safety_path)
+        assert not report.is_safe_to_retry
+        assert not report.unsafe_operation_in_progress
+        assert report.unsafe_operations_completed == 1
+
+    @patch(f"{TASK}.internal_request")
+    def test_run_ir_wait_error(
+        self, mock_ir: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Test run raises RuntimeError when IR wait fails."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         data_dir, snap_path, data_path, sub = self._setup_files(tmp_path)
 
         class MockWaitError(RuntimeError):
@@ -419,10 +472,17 @@ class TestRun:
                 task_git_url="https://github.com/test/repo",
                 task_git_revision="main",
             )
+        report = retry_safety.load_result(retry_safety_path)
+        assert not report.is_safe_to_retry
+        assert report.unsafe_operation_in_progress
 
     @patch(f"{TASK}.internal_request")
-    def test_run_invalid_env(self, mock_ir: MagicMock, tmp_path: Path) -> None:
+    def test_run_invalid_env(
+        self, mock_ir: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Test run raises when cdn.env is invalid."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         data_dir, snap_path, _, sub = self._setup_files(tmp_path)
         data_file = data_dir / sub / "data.json"
         data_file.write_text(json.dumps({"cdn": {"env": "invalid"}}))
@@ -439,6 +499,8 @@ class TestRun:
                 task_git_url="https://github.com/test/repo",
                 task_git_revision="main",
             )
+        report = retry_safety.load_result(retry_safety_path)
+        assert report.is_safe_to_retry
 
     @patch(f"{TASK}.internal_request")
     def test_run_service_account(self, mock_ir: MagicMock, tmp_path: Path) -> None:
