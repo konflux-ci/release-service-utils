@@ -98,6 +98,16 @@ def test_run_cmd_stream_stdout_does_not_capture(capfd: pytest.CaptureFixture[str
     assert "live-progress" in capfd.readouterr().out
 
 
+def test_run_cmd_stream_stderr_does_not_capture(capfd: pytest.CaptureFixture[str]) -> None:
+    """``stream_stderr=True`` inherits stderr and leaves stdout capture available."""
+    result = subprocess_cmd.run_cmd(
+        ["sh", "-c", "echo output; echo live-warning >&2"], stream_stderr=True
+    )
+    assert result.stdout.strip() == "output"
+    assert result.stderr is None
+    assert "live-warning" in capfd.readouterr().err
+
+
 def test_run_cmd_stream_stdout_default_still_captures() -> None:
     """The default (``stream_stdout=False``) keeps piping stdout for callers that parse it."""
     r = subprocess_cmd.run_cmd(["echo", "hi"], check=True)
