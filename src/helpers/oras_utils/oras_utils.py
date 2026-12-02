@@ -169,18 +169,20 @@ def oras_pull(
     pull_spec: str,
     download_dir: Path,
     *,
+    platform: str | None = None,
     stderr_path: Path | None = None,
 ) -> None:
-    """Pull an OCI artifact into *download_dir* using select-oci-auth and oras."""
+    """Pull an OCI artifact into *download_dir* using select-oci-auth and oras.
+
+    When *platform* is given, select that platform from the artifact index.
+    """
     with oci_auth.auth_file(str(pull_spec), stderr_path=stderr_path) as auth_path:
+        cmd = ["oras", "pull", "--registry-config", str(auth_path)]
+        if platform is not None:
+            cmd.extend(["--platform", platform])
+        cmd.append(str(pull_spec))
         subprocess_cmd.run_cmd(
-            [
-                "oras",
-                "pull",
-                "--registry-config",
-                str(auth_path),
-                str(pull_spec),
-            ],
+            cmd,
             cwd=download_dir,
             stderr_path=stderr_path,
             check=True,

@@ -33,6 +33,7 @@ def run_cmd(
     stderr_path: Path | None = None,
     check: bool = True,
     stream_stdout: bool = False,
+    stream_stderr: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run *cmd*; capture stdout as text; optionally tee stderr to *stderr_path*.
 
@@ -44,17 +45,17 @@ def run_cmd(
     stream straight to the Tekton step log in real time like the old bash
     tasks did. ``result.stdout`` is ``None`` when *stream_stdout* is set.
 
-    When *stderr_path* is set, child stderr is appended to that file *and*
-    copied to this process's stderr (bash ``2> >(tee -a file >&2)``). That keeps
-    a copy for Tekton result failures without hiding live child progress from
-    the step log. ``PYTHONUNBUFFERED=1`` is also set so child Python processes
-    flush logs immediately when there is no TTY.
+    Set *stream_stderr* to inherit stderr, leaving ``result.stderr`` as ``None``.
+    When *stderr_path* is set, it takes precedence and tees stderr to both the
+    file and the step log (bash ``2> >(tee -a file >&2)``).
+    ``PYTHONUNBUFFERED=1`` is also set so child Python processes flush logs
+    immediately when there is no TTY.
     """
     # Child must inherit pod env (PATH, KUBECONFIG, etc.); only overlay *env*.
     merged: dict[str, str] = {**os.environ, **dict(env or {})}
     merged.setdefault("PYTHONUNBUFFERED", "1")
     argv = [str(x) for x in cmd]
-    err_f: Any = subprocess.PIPE
+    err_f: Any = None if stream_stderr else subprocess.PIPE
     tee_proc: subprocess.Popen[bytes] | None = None
     failed_cmd: list[str] | None = None
     try:
