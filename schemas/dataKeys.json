@@ -595,6 +595,10 @@
                 "type": "string",
                 "description": "The component name found in the snapshot e.g. example-component"
               },
+              "version": {
+                "type": "string",
+                "description": "The component version found in the snapshot to match against e.g. stable"
+              },
               "signingOptions": {
                 "type": "object",
                 "description": "Component signing options for sign-and-push-to-internal-oci",

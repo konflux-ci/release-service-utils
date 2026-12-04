@@ -5,7 +5,7 @@ The mapping is expected to live under the ``mapping`` key of the data file
 (the merged ReleasePlanAdmission data). If the data file is missing, or has
 no ``mapping`` key, the Snapshot spec file is left untouched and the task
 reports ``mapped=false``. Otherwise, the mapping's components are merged with
-the Snapshot's components by name, tag templates are expanded, image
+the Snapshot's components by name and version, tag templates are expanded, image
 metadata (labels, annotations, env vars, media type) is attached to each
 component, and repository URLs are translated between the quay.io and
 registry.redhat.io namespaces.
@@ -390,28 +390,62 @@ def ensure_implicit_timestamp_value(
     return json_merge.unique_sorted(list(tags) + [timestamp])
 
 
+def check_version_mismatch(original: list[dict], mapping: list[dict]) -> None:
+    """Fail if a component name is versioned in only one of the two lists."""
+
+    def is_versioned(component: dict) -> bool:
+        version = component.get("version")
+        return isinstance(version, str) and bool(version)
+
+    original_versioned = {c["name"]: is_versioned(c) for c in original if c.get("name")}
+    mapping_versioned = {c["name"]: is_versioned(c) for c in mapping if c.get("name")}
+    mismatched = sorted(
+        name
+        for name in original_versioned.keys() & mapping_versioned.keys()
+        if original_versioned[name] != mapping_versioned[name]
+    )
+    if mismatched:
+        raise ValueError(
+            "These components are versioned in the Snapshot but not in "
+            "data.mapping.components or vice versa. Versions must be used on "
+            f"both sides or neither: {mismatched}"
+        )
+
+
 def merge_components(original: list[dict], mapping: list[dict]) -> list[dict]:
-    """Merge ``original`` (Snapshot) and ``mapping`` components by name.
+    """Merge ``original`` (Snapshot) and ``mapping`` components by name and version.
 
     Only components present in both lists are kept, mirroring
-    ``group_by(.name) | select(length > 1)``. Matching components are merged
-    with :func:`json_merge.jq_multiply`, giving the mapping's values
-    precedence. Results are ordered by component name.
+    ``group_by(.name, .version) | select(length > 1)``. Matching components
+    are merged with :func:`json_merge.jq_multiply`, giving the mapping's
+    values precedence.
 
     Raises:
-        ValueError: if any component is missing a non-empty string ``name``.
+        ValueError: if any component is missing a non-empty string ``name``,
+            or if a name is versioned in one list but not the other (see
+            :func:`check_version_mismatch`).
 
     """
-    groups: dict[str, list[dict]] = {}
+    groups: dict[tuple[str, str], list[dict]] = {}
     for component in list(original) + list(mapping):
         name = component.get("name")
         if not isinstance(name, str) or not name:
             raise ValueError(f"Component is missing a valid 'name' field: {component!r}")
-        groups.setdefault(name, []).append(component)
+        version = component.get("version")
+        if not isinstance(version, str) or not version:
+            logger.warning("Component '%s' has no version set", name)
+            # Backward compatibility: This should raise ValueError once
+            # every component uses version.
+            version = ""
+        groups.setdefault((name, version), []).append(component)
+
+    # Backward compatibility: remove once every component has a version, then
+    # a mismatch just drops like a name mismatch already does.
+    check_version_mismatch(original, mapping)
 
     merged: list[dict] = []
-    for name in sorted(groups):
-        group = groups[name]
+    for key in sorted(groups):
+        group = groups[key]
         if len(group) < 2:
             continue
         result: dict = {}
@@ -503,13 +537,14 @@ def process_component(
 ) -> None:
     """Mutate ``component`` in place: attach metadata, expand tags, translate registry URLs."""
     name = component.get("name")
+    version = component.get("version") or ""
     container_image = component.get("containerImage") or ""
     try:
         image_ref.split_digest_qualified_ref(container_image)
     except ValueError as exc:
         raise ValueError(
-            f"Component {name} contains an invalid containerImage value. "
-            f"sha reference is required: {container_image}"
+            f"Component name: {name} version: {version} contains an invalid "
+            f"containerImage value. sha reference is required: {container_image}"
         ) from exc
 
     git_sha = _git_revision_str(component)
@@ -522,7 +557,8 @@ def process_component(
     arch_infos = get_arch_fn(container_image)
     if not arch_infos:
         raise RuntimeError(
-            f"No architectures were discovered for component {name} ({container_image})"
+            f"No architectures were discovered for component name: {name} "
+            f"version: {version} ({container_image})"
         )
     # OCI artifacts (e.g. disk images) may not carry platform information. Default
     # to linux/amd64 rather than raising KeyError so such components can still be
@@ -608,7 +644,9 @@ def process_component(
 
     for repository in component.get("repositories") or []:
         url = repository.get("url") or ""
-        logger.info("Processing component: %s, repository: %s", name, url)
+        logger.info(
+            "Processing component name: %s version: %s, repository: %s", name, version, url
+        )
         repo_tags = repository.get("tags") or []
         tags_pre_substitution = json_merge.unique_sorted(
             list(default_component_tags) + list(repo_tags)
@@ -737,14 +775,17 @@ def apply_mapping(
     snapshot["components"] = merged_components
 
     if fail_on_empty_result and not merged_components:
+        snapshot_keys = [(c.get("name"), c.get("version")) for c in original_components]
+        mapping_keys = [(c.get("name"), c.get("version")) for c in mapping_components]
         raise ValueError(
             "Resulting snapshot contains 0 components. This means that there were 0 "
-            "components present in both your Snapshot and your ReleasePlanAdmission "
-            "mapping. Take a look at your component names and make sure that all "
-            "components you want to release from the snapshot are present in the "
-            "ReleasePlanAdmission (by the name field of the component). "
-            f"Components in snapshot: {[c.get('name') for c in original_components]} "
-            f"Components in mapping: {[c.get('name') for c in mapping_components]}"
+            "components present in both your Snapshot and the mapping (merged from "
+            "your Release, ReleasePlan, and ReleasePlanAdmission data). Take a look "
+            "at your component names and versions and make sure that all components "
+            "you want to release from the snapshot are present in the mapping (by "
+            "the name and version fields of the component). "
+            f"Components in snapshot: {snapshot_keys} "
+            f"Components in mapping: {mapping_keys}"
         )
 
     process_components(
