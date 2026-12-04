@@ -1164,6 +1164,31 @@
           }
         }
       }
+    },
+    "ocpSigning": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "OCP payload and client checksum signing inputs and managed client policy",
+      "properties": {
+        "inputArtifact": {
+          "type": "string",
+          "pattern": "^oci:[^\\s=@]+@sha256:[0-9a-f]{64}$",
+          "description": "Immutable input Trusted Artifact supplied by the Release"
+        },
+        "clientType": {
+          "type": "string",
+          "enum": [
+            "ocp",
+            "ocp-dev-preview"
+          ],
+          "description": "Client type selected by the managed ReleasePlanAdmission"
+        },
+        "dryRun": {
+          "type": "boolean",
+          "default": false,
+          "description": "Validate inputs and return an unsigned signing plan without contacting the signing service"
+        }
+      }
     }
   },
   "allOf": [
