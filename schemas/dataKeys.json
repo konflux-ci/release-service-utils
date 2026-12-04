@@ -1172,7 +1172,7 @@
       "properties": {
         "inputArtifact": {
           "type": "string",
-          "pattern": "^oci://[^\\s=@]+@sha256:[0-9a-f]{64}$",
+          "pattern": "^oci:[^\\s=@]+@sha256:[0-9a-f]{64}$",
           "description": "Immutable input Trusted Artifact supplied by the Release"
         },
         "clientType": {
