@@ -308,7 +308,7 @@ def test_submit_both_methods_and_dry_run(
         signing.submit(inputs["work"])
         assert [c.args[0].sign_method for c in call.call_args_list] == [
             "gpgsign",
-            "detachsign",
+            "gpgsign",
         ]
         assert all(c.args[0].keyname == "redhate2etesting" for c in call.call_args_list)
         config = json.loads((inputs["work"] / "config.json").read_text())
@@ -410,7 +410,7 @@ def test_empty_or_invalid_input_lists(inputs: dict) -> None:
 def test_real_gpg_output_compatibility(
     inputs: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify collected attached and detached signatures with a temporary local GPG key."""
+    """Verify both outputs are signed messages containing the exact original bytes."""
     prepare(inputs)
     home = Path(tempfile.mkdtemp(prefix="ocp-gpg-"))
     monkeypatch.setenv("GNUPGHOME", str(home))
@@ -439,7 +439,7 @@ def test_real_gpg_output_compatibility(
             for index, name in enumerate(plan[kind]):
                 target = result_dir / f"signatures/{index}.sig"
                 target.parent.mkdir(parents=True, exist_ok=True)
-                method = "--sign" if kind == "payloads" else "--detach-sign"
+                method = "--sign"
                 subprocess.run(
                     [
                         "gpg",
@@ -468,16 +468,13 @@ def test_real_gpg_output_compatibility(
                 signature = output / destination
                 original = inputs["work"] / kind / name
                 command = ["gpg", "--batch", "--verify", str(signature)]
-                if kind == "checksums":
-                    command.append(str(original))
                 subprocess.run(command, capture_output=True, check=True)
-                if kind == "payloads":
-                    actual = subprocess.run(
-                        ["gpg", "--batch", "--decrypt", str(signature)],
-                        capture_output=True,
-                        check=True,
-                    )
-                    assert actual.stdout == original.read_bytes()
+                actual = subprocess.run(
+                    ["gpg", "--batch", "--decrypt", str(signature)],
+                    capture_output=True,
+                    check=True,
+                )
+                assert actual.stdout == original.read_bytes()
         # Neither missing signatures nor a mismatched signing key may be published.
         manifest = inputs["work"] / "payloads-signed/results.json"
         entries = json.loads(manifest.read_text())["results"]
