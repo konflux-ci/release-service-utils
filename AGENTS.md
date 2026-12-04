@@ -10,8 +10,9 @@ Container image (UBI9) with Python scripts, wrappers, and templates used by Tekt
 - `publish-to-cgw-wrapper/` — Content Gateway publishing (for push-artifacts-to-cdn)
 - `developer-portal-wrapper/` — Content Gateway publishing (for push-disk-images)
 - `kafka/` — Kafka producer/consumer
-- `scripts/python/helpers/` — Shared helpers (auth, HTTP, retry, tekton results, file I/O, OSIDB)
-- `scripts/python/tasks/` — Python task implementations (e.g., check_embargoed_cves)
+- `src/helpers/` — Shared helpers (auth, HTTP, retry, tekton results, file I/O, OSIDB)
+- `src/tasks/` — Python Tekton task implementations (managed, internal, aux)
+- `src/scripts/` — CronJobs and other ops CLIs
 - `templates/` — Jinja2 templates (advisory.yaml.jinja, GraphQL)
 - `utils/` — General utilities (apply_template, get_resource, find_matching_purl)
 - `integration-tests/` — Orchestration harness that detects which catalog E2E suites are affected by utils changes, patches a temporary catalog fork with the new image, and runs the matching tests
@@ -32,7 +33,8 @@ Container image (UBI9) with Python scripts, wrappers, and templates used by Tekt
 - Retry with exponential backoff: use `retry.retry_with_exponential_backoff()` from helpers.
 - HTTP requests: use `http_client.get_text()` from helpers (retries, 429/404 backoff built in).
 - Tekton result files: use `tekton.result_paths_from_env()` to read env var paths, `tekton.CheckStepError` for step failures.
-- Cross-cutting helpers go in `scripts/python/helpers/`; task scripts go in `scripts/python/tasks/`.
+- Cross-cutting helpers go in `src/helpers/`; Tekton task scripts go in `src/tasks/`;
+  CronJobs and other ops CLIs go in `src/scripts/`.
 - Flag any function that is not called elsewhere; the unit tests for it do not count as being called elsewhere.
 - Run validations with: `uv run black . && uv run flake8 && ruff check --select D <changed files>`.
 
@@ -59,6 +61,6 @@ Container image (UBI9) with Python scripts, wrappers, and templates used by Tekt
 
 ## Key Patterns
 
-- Internal task scripts (`scripts/python/tasks/internal/`) must catch all exceptions in `main()` and save errors to Tekton result files (the script itself must succeed).
-- Managed task scripts (`scripts/python/tasks/managed/`) must not catch exceptions in `main()` — let the script fail with traceback.
+- Internal task scripts (`src/tasks/internal/`) must catch all exceptions in `main()` and save errors to Tekton result files (the script itself must succeed).
+- Managed task scripts (`src/tasks/managed/`) must not catch exceptions in `main()` — let the script fail with traceback.
 - Keep child CLI output visible in Tekton logs: `run_cmd(..., stream_stdout=True)` for long-running commands, or `stderr_path=` to tee stderr to the step; log captured `stderr` on failure.

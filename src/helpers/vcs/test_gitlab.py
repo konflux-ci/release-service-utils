@@ -220,6 +220,13 @@ def test_is_insufficient_scope_error() -> None:
     )
 
 
+def test_is_not_found_error() -> None:
+    """Detect GitLab 404 responses."""
+    assert gitlab.is_not_found_error(GitlabError("not found", response_code=404))
+    assert not gitlab.is_not_found_error(GitlabError("forbidden", response_code=403))
+    assert not gitlab.is_not_found_error(RuntimeError("missing"))
+
+
 def test_client_from_credentials(tmp_path: Path) -> None:
     """Build a client from credentials loaded from a secret mount."""
     secret = tmp_path / "secret"
@@ -311,6 +318,83 @@ def test_iter_open_merge_requests_paginates() -> None:
     project.mergerequests.list.assert_any_call(
         state="opened",
         search="Konflux",
+        per_page=100,
+        page=1,
+    )
+
+
+def test_commit_is_ancestor_of_matches_merge_base() -> None:
+    """A merge-base equal to the commit means the commit is on the ref."""
+    project = mock.Mock()
+    project.repository_merge_base.return_value = {"id": "abc123"}
+    assert gitlab.commit_is_ancestor_of(project, "ABC123", "main") is True
+    project.repository_merge_base.assert_called_once_with(["main", "ABC123"])
+
+
+def test_commit_is_ancestor_of_false_when_histories_diverged() -> None:
+    """A different merge-base means the commit is not on the ref."""
+    project = mock.Mock()
+    project.repository_merge_base.return_value = {"id": "mainsha"}
+    assert gitlab.commit_is_ancestor_of(project, "branchsha", "main") is False
+
+
+def test_commit_is_ancestor_of_false_on_404() -> None:
+    """GitLab 404 (no common ancestor) is not on the ref."""
+    project = mock.Mock()
+    project.repository_merge_base.side_effect = GitlabError("not found", response_code=404)
+    assert gitlab.commit_is_ancestor_of(project, "deadbeef", "main") is False
+
+
+def test_commit_is_ancestor_of_reraises_server_error() -> None:
+    """Non-404 GitLab errors propagate so callers can fail closed."""
+    project = mock.Mock()
+    project.repository_merge_base.side_effect = GitlabError("boom", response_code=500)
+    with pytest.raises(GitlabError):
+        gitlab.commit_is_ancestor_of(project, "deadbeef", "main")
+
+
+def test_commit_is_ancestor_of_rejects_empty_inputs() -> None:
+    """Empty SHA or ref is not an ancestor relationship."""
+    project = mock.Mock()
+    assert gitlab.commit_is_ancestor_of(project, "", "main") is False
+    assert gitlab.commit_is_ancestor_of(project, "abc", "") is False
+    project.repository_merge_base.assert_not_called()
+
+
+def test_commit_is_ancestor_of_reads_object_merge_base() -> None:
+    """A merge-base object with an id is treated like the dict form."""
+    project = mock.Mock()
+    merge_base = mock.Mock()
+    merge_base.id = "abc123"
+    project.repository_merge_base.return_value = merge_base
+    assert gitlab.commit_is_ancestor_of(project, "abc123", "main") is True
+
+
+def test_commit_is_ancestor_of_false_when_merge_base_has_no_id() -> None:
+    """A merge-base without an id is not an ancestor match."""
+    project = mock.Mock()
+    project.repository_merge_base.return_value = {}
+    assert gitlab.commit_is_ancestor_of(project, "abc123", "main") is False
+
+
+def test_iter_branches_paginates() -> None:
+    """Yield each page of repository branches."""
+    first = mock.Mock()
+    first.name = "konflux-advisory-a"
+    second = mock.Mock()
+    second.name = "konflux-advisory-b"
+    project = mock.Mock()
+
+    def _list(**kwargs: object) -> list[object]:
+        page = int(kwargs["page"])  # type: ignore[arg-type]
+        pages: list[list[object]] = [[first], [second], []]
+        return pages[page - 1] if page <= len(pages) else []
+
+    project.branches.list.side_effect = _list
+    items = list(gitlab.iter_branches(project, search="konflux-advisory-"))
+    assert [item.name for item in items] == ["konflux-advisory-a", "konflux-advisory-b"]
+    project.branches.list.assert_any_call(
+        search="konflux-advisory-",
         per_page=100,
         page=1,
     )
@@ -1995,6 +2079,13 @@ def test_close_and_delete_remote_branch() -> None:
     client = _mock_gitlab_client()
     gitlab.delete_remote_branch(client, "g/r", "feat")
     client.projects.get.return_value.branches.delete.assert_called_once_with("feat")
+
+
+def test_add_merge_request_note() -> None:
+    """Create a note on a merge request."""
+    merge_request = mock.Mock()
+    gitlab.add_merge_request_note(merge_request, "stale")
+    merge_request.notes.create.assert_called_once_with({"body": "stale"})
 
 
 def test_cleanup_merge_request_branch_logs_failures() -> None:

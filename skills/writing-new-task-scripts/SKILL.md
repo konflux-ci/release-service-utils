@@ -34,14 +34,16 @@ container image (`quay.io/konflux-ci/release-service-utils`).
 
 | Task type | Catalog path | Utils script path |
 |-----------|--------------|-------------------|
-| **Managed** (runs on managed cluster, secrets available) | `tasks/managed/<name>/` | `scripts/python/tasks/managed/<snake_name>.py` |
-| **Internal** (runs via internal-request on another cluster) | `tasks/internal/<name>/` | `scripts/python/tasks/internal/<snake_name>.py` |
-| **Auxiliary** (helper Tekton task not used in regular pipelines) | `tasks/aux/<name>/` | `scripts/python/tasks/aux/<snake_name>.py` |
+| **Managed** (runs on managed cluster, secrets available) | `tasks/managed/<name>/` | `src/tasks/managed/<snake_name>/` |
+| **Internal** (runs via internal-request on another cluster) | `tasks/internal/<name>/` | `src/tasks/internal/<snake_name>/` |
+| **Auxiliary** (helper Tekton task not used in regular pipelines) | `tasks/aux/<name>/` | `src/tasks/aux/<snake_name>/` |
+
+CronJobs and other ops CLIs go in `src/scripts/`.
 
 Naming: catalog uses kebab-case (`check-data-keys`); utils uses snake_case
 (`check_data_keys.py`). Co-located test: `test_<snake_name>.py` in the same directory.
 
-Helpers live in `scripts/python/helpers/` — never put reusable logic in a task file.
+Helpers live in `src/helpers/` — never put reusable logic in a task file.
 
 ---
 
