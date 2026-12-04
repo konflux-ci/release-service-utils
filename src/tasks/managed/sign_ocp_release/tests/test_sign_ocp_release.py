@@ -15,7 +15,7 @@ import pytest
 from release_service_utils.tasks.managed.sign_ocp_release import sign_ocp_release as signing
 
 REPO = "quay.io/openshift-release-dev/ocp-release"
-ARTIFACT = "oci://quay.io/example/artifacts@sha256:" + "a" * 64
+ARTIFACT = "oci:quay.io/example/artifacts@sha256:" + "a" * 64
 CONFIG = {
     "SIG_KEY_NAME": "redhate2etesting",
     "KERBEROS_KEYTAB_SECRET": "stage-keytab",
