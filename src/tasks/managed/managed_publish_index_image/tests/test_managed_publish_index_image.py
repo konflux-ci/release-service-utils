@@ -4,18 +4,24 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 import json
+from pathlib import Path
 import re
 import sys
 
 import pytest
 from unittest import mock
 
+from release_service_utils.helpers import retry_safety
 from release_service_utils.tasks.managed import managed_publish_index_image
 from release_service_utils.tasks.managed.managed_publish_index_image import (
     managed_publish_index_image as mpi_module,
 )
 
 _create_ir_wrapper = mpi_module._create_ir_wrapper
+cleanup_existing_requests_for_pipeline_run = (
+    mpi_module.cleanup_existing_requests_for_pipeline_run
+)
+existing_cleanup_request_count = mpi_module.existing_cleanup_request_count
 format_seconds = mpi_module.format_seconds
 make_parser = mpi_module.make_parser
 main = mpi_module.main
@@ -109,10 +115,17 @@ def test_make_parser() -> None:
 @pytest.fixture
 def fix_cleanup_existing_requests():
     """Mock _cleanup_existing_requests to do nothing."""
-    with mock.patch.object(
-        managed_publish_index_image.managed_publish_index_image,
-        "_cleanup_existing_requests",
-    ) as mock_cleanup:
+    with (
+        mock.patch.object(
+            managed_publish_index_image.managed_publish_index_image,
+            "_cleanup_existing_requests",
+        ) as mock_cleanup,
+        mock.patch.object(
+            managed_publish_index_image.managed_publish_index_image,
+            "existing_cleanup_request_count",
+            return_value=0,
+        ),
+    ):
         yield mock_cleanup
 
 
@@ -210,12 +223,14 @@ def test_main(
     data_file,
     results_file,
     fix_cleanup_existing_requests,
-    fix_spawn_internal_request,
     fix_wait_ok,
     fix_fetch_results_ok,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Test main function with successful pipeline execution."""
+    retry_safety_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
     monkeypatch.setattr(
         sys,
         "argv",
@@ -239,19 +254,27 @@ def test_main(
             "INFO",
         ],
     )
-    assert main() == 0
+    with mock.patch.object(mpi_module, "_create_internal_request", return_value="publish-ok"):
+        assert main() == 0
+
+    report = retry_safety.load_result(retry_safety_path)
+    assert not report.is_safe_to_retry
+    assert not report.unsafe_operation_in_progress
+    assert report.unsafe_operations_completed == 4
 
 
 def test_main_failed(
     data_file,
     results_file,
     fix_cleanup_existing_requests,
-    fix_spawn_internal_request,
     fix_wait_failed,
     fix_fetch_results_error,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Test main function when pipeline execution fails."""
+    retry_safety_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
     monkeypatch.setattr(
         sys,
         "argv",
@@ -275,7 +298,12 @@ def test_main_failed(
             "INFO",
         ],
     )
-    assert main() == 1
+    with mock.patch.object(mpi_module, "_create_internal_request", return_value="publish-ok"):
+        assert main() == 1
+    report = retry_safety.load_result(retry_safety_path)
+    assert not report.is_safe_to_retry
+    assert not report.unsafe_operation_in_progress
+    assert report.unsafe_operations_completed == 4
 
 
 def test_main_exception(
@@ -283,9 +311,12 @@ def test_main_exception(
     results_file,
     fix_cleanup_existing_requests,
     fix_spawn_internal_request,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Test main function when create_internal_request raises an exception."""
+    retry_safety_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
     with mock.patch.object(
         managed_publish_index_image.managed_publish_index_image,
         "create_internal_request",
@@ -326,6 +357,7 @@ def test_main_exception(
             match=re.escape("Failed to get internal request"),
         ):
             main()
+    assert retry_safety.load_result(retry_safety_path).is_safe_to_retry
 
 
 class TestCreateIrWrapper:
@@ -359,6 +391,7 @@ class TestCreateIrWrapper:
                 labels=labels,
                 task_timeout="1h",
                 pipeline_timeout="2h",
+                retry_safety_recorder=retry_safety.RetrySafetyRecorder.disabled(),
             )
 
             assert result == "test-request-id"
@@ -403,6 +436,7 @@ class TestCreateIrWrapper:
                 labels=labels,
                 task_timeout="1h",
                 pipeline_timeout="2h",
+                retry_safety_recorder=retry_safety.RetrySafetyRecorder.disabled(),
             )
 
             assert result == "test-request-id"
@@ -442,6 +476,7 @@ class TestCreateIrWrapper:
                 labels=labels,
                 task_timeout="1h",
                 pipeline_timeout="2h",
+                retry_safety_recorder=retry_safety.RetrySafetyRecorder.disabled(),
             )
 
             assert result == "test-request-id"
@@ -457,6 +492,72 @@ class TestCreateIrWrapper:
                 service_account=None,
             )
             mock_create_ir.assert_called_once_with({"test": "payload"})
+
+
+def test_cleanup_existing_requests_for_pipeline_run_noops_when_nothing_deleted() -> None:
+    """Restore the safe state when cleanup finds no prior publishing requests."""
+    recorder = retry_safety.RetrySafetyRecorder.disabled()
+
+    with (
+        mock.patch.object(mpi_module, "existing_cleanup_request_count", return_value=0),
+        mock.patch.object(mpi_module, "_cleanup_existing_requests") as cleanup_requests,
+    ):
+        cleanup_existing_requests_for_pipeline_run(
+            pipeline_run_id="run-123",
+            retry_safety_recorder=recorder,
+        )
+
+    cleanup_requests.assert_called_once()
+    assert recorder.report.is_safe_to_retry is True
+    assert recorder.report.unsafe_operations_completed == 0
+
+
+def test_cleanup_existing_requests_for_pipeline_run_records_deleted_requests() -> None:
+    """Record unsafe cleanup when prior publishing requests are deleted."""
+    recorder = retry_safety.RetrySafetyRecorder.disabled()
+
+    with (
+        mock.patch.object(mpi_module, "existing_cleanup_request_count", return_value=2),
+        mock.patch.object(mpi_module, "_cleanup_existing_requests") as cleanup_requests,
+    ):
+        cleanup_existing_requests_for_pipeline_run(
+            pipeline_run_id="run-123",
+            retry_safety_recorder=recorder,
+        )
+
+    cleanup_requests.assert_called_once()
+    assert recorder.report.is_safe_to_retry is False
+    assert recorder.report.unsafe_operation_in_progress is False
+    assert recorder.report.unsafe_operations_completed == 2
+
+
+def test_existing_cleanup_request_count_filters_invalid_items() -> None:
+    """Count only InternalRequests with valid metadata names."""
+    with (
+        mock.patch.object(
+            mpi_module.ir_helpers,
+            "_default_k8s_api",
+            return_value=mock.sentinel.k8s_api,
+        ),
+        mock.patch.object(
+            mpi_module.ir_helpers,
+            "_fetch_internal_requests",
+            return_value=[
+                {"metadata": {"name": "old-ir-1"}},
+                {"metadata": {"name": ""}},
+                {"metadata": {"name": 123}},
+                "not-a-dict",
+                {"metadata": {"name": "old-ir-2"}},
+            ],
+        ) as fetch_requests,
+    ):
+        count = existing_cleanup_request_count(pipeline_run_id="run-123")
+
+    assert count == 2
+    assert fetch_requests.call_args.kwargs["label_selector"] == (
+        "internal-services.appstudio.openshift.io/pipelinerun-uid=run-123,"
+        "internal-services.appstudio.openshift.io/pipeline-name=publish-index-image-pipeline"
+    )
 
 
 class TestMainEdgeCases:

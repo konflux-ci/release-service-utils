@@ -627,7 +627,9 @@ def process_component(
 
 
 def get_submit_config(
-    configmap: dict[str, Any], args: argparse.Namespace, data_file: dict[str, Any]
+    configmap: dict[str, Any],
+    args: argparse.Namespace,
+    data_file: dict[str, Any],
 ) -> SubmitConfig:
     """Build a SubmitConfig from a signing ConfigMap, CLI arguments, and data file.
 
@@ -635,7 +637,6 @@ def get_submit_config(
         configmap: Parsed ConfigMap dictionary as returned by get_configmap.
         args: Parsed CLI arguments containing submission-related flags.
         data_file: Parsed Konflux data file; provides the ``intention`` value.
-
     Returns:
         SubmitConfig populated from the configmap, CLI args, and data file.
 

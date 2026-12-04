@@ -12,12 +12,13 @@ For each component/repository/tag in the snapshot, the script:
 
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
-from release_service_utils.helpers import file, skopeo, tekton
+from release_service_utils.helpers import file, retry_safety, skopeo, tekton
 from release_service_utils.helpers.logger import logger
 from release_service_utils.helpers.subprocess_cmd import run_cmd_text
 
@@ -98,7 +99,19 @@ def _process_repository(
     for tag in repository.get("tags") or []:
         bundle_ref = f"{repo_url}:{tag}@{digest}"
         output_ref = f"{acceptable_bundles}:{timestamp_tag}"
+        retry_details = {
+            "repository": repo_url,
+            "tag": tag,
+            "acceptable_bundles": acceptable_bundles,
+        }
+        retry_safety_recorder = retry_safety.shared_recorder(
+            os.environ.get("RESULT_RETRY_SAFETY")
+        )
 
+        retry_safety_recorder.mark_unsafe_operation_started(
+            "Started updating trusted task bundles",
+            details=retry_details,
+        )
         if latest_exists:
             logger.info("Adding %s to %s", bundle_ref, output_ref)
             _ec_track_bundle(
@@ -112,6 +125,10 @@ def _process_repository(
 
         logger.info("Tagging %s as :latest", output_ref)
         _tag_as_latest(acceptable_bundles, timestamp_tag)
+        retry_safety_recorder.mark_unsafe_operation_completed(
+            "Updated trusted task bundles",
+            details=retry_details,
+        )
         latest_exists = True
 
 
