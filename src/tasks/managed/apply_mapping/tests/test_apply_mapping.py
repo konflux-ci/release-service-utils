@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -64,6 +66,13 @@ def _fake_get_arch(
         return [{"platform": {"architecture": architecture, "os": os_name}, "digest": digest}]
 
     return _get_arch
+
+
+@pytest.fixture
+def executor() -> Iterator[ThreadPoolExecutor]:
+    """Provide an executor for component-processing tests."""
+    with ThreadPoolExecutor() as component_executor:
+        yield component_executor
 
 
 # ---------------------------------------------------------------------------
@@ -1679,7 +1688,71 @@ def test_process_component_jinja_substitution_label_with_dashes() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_process_components_applies_mapping_defaults() -> None:
+def test_process_components_schedules_all_components_asynchronously() -> None:
+    """All components are scheduled through the asynchronous component wrapper."""
+    snapshot = {
+        "components": [
+            _base_component(name="comp1"),
+            _base_component(name="comp2"),
+        ]
+    }
+    first_future: Future[dict] = Future()
+    second_future: Future[dict] = Future()
+    first_future.set_result({"name": "comp1", "processed": True})
+    second_future.set_result({"name": "comp2", "processed": True})
+    executor = mock.Mock()
+    executor.submit.side_effect = [first_future, second_future]
+
+    apply_mapping.process_components(
+        snapshot,
+        {"defaults": {"tags": ["default-tag"]}},
+        False,
+        inspect_fn=_fake_inspect({}, {}),
+        list_tags_fn=_fake_list_tags({}),
+        get_arch_fn=_fake_get_arch(),
+        format_date_fn=_fake_format_date,
+        current_timestamp_fn=lambda: "NOW",
+        executor=executor,
+    )
+
+    assert executor.submit.call_count == 2
+    for call, component_name in zip(executor.submit.call_args_list, ("comp1", "comp2")):
+        assert call.args[1]["name"] == component_name
+        assert call.kwargs["default_tags"] == ["default-tag"]
+        assert call.kwargs["current_timestamp"] == "NOW"
+    assert snapshot["components"] == [
+        {"name": "comp1", "processed": True},
+        {"name": "comp2", "processed": True},
+    ]
+
+
+def test_process_components_reports_all_worker_failures() -> None:
+    """Failures from concurrent component processing include every component."""
+    snapshot = {
+        "components": [
+            _base_component(name="first"),
+            _base_component(name="second"),
+        ]
+    }
+    first_future: Future[None] = Future()
+    second_future: Future[None] = Future()
+    first_future.set_exception(ValueError("first failure"))
+    second_future.set_exception(RuntimeError("second failure"))
+    executor = mock.Mock()
+    executor.submit.side_effect = [first_future, second_future]
+
+    with pytest.raises(RuntimeError) as exc_info:
+        apply_mapping.process_components(snapshot, {}, False, executor=executor)
+
+    assert str(exc_info.value) == (
+        "Failed to process component(s):\n"
+        "Component 'first': first failure\n"
+        "Component 'second': second failure"
+    )
+    assert isinstance(exc_info.value.__cause__, ValueError)
+
+
+def test_process_components_applies_mapping_defaults(executor: ThreadPoolExecutor) -> None:
     """Mapping-level defaults.tags/contentGateway are applied to all components."""
     snapshot = {
         "components": [
@@ -1696,13 +1769,16 @@ def test_process_components_applies_mapping_defaults() -> None:
         get_arch_fn=_fake_get_arch(),
         format_date_fn=_fake_format_date,
         current_timestamp_fn=lambda: "NOW",
+        executor=executor,
     )
     component = snapshot["components"][0]
     assert component["repositories"][0]["tags"] == ["default-tag"]
     assert component["contentGateway"] == {"publish": True}
 
 
-def test_process_components_additional_tags_label_expands_per_component() -> None:
+def test_process_components_additional_tags_label_expands_per_component(
+    executor: ThreadPoolExecutor,
+) -> None:
     """A ``defaults.tags`` reference expands per-component, using each image's own label."""
     snapshot = {
         "components": [
@@ -1738,13 +1814,16 @@ def test_process_components_additional_tags_label_expands_per_component() -> Non
         get_arch_fn=_fake_get_arch(),
         format_date_fn=_fake_format_date,
         current_timestamp_fn=lambda: "NOW",
+        executor=executor,
     )
     comp1, comp2 = snapshot["components"]
     assert sorted(comp1["repositories"][0]["tags"]) == ["1.0", "1.0-latest"]
     assert comp2["repositories"][0]["tags"] == ["2.0"]
 
 
-def test_process_components_incrementer_cache_reset_per_component() -> None:
+def test_process_components_incrementer_cache_reset_per_component(
+    executor: ThreadPoolExecutor,
+) -> None:
     """Each component gets an independent component-incrementer cache."""
     snapshot = {
         "components": [
@@ -1768,12 +1847,13 @@ def test_process_components_incrementer_cache_reset_per_component() -> None:
         get_arch_fn=_fake_get_arch(),
         format_date_fn=_fake_format_date,
         current_timestamp_fn=lambda: "NOW",
+        executor=executor,
     )
     assert snapshot["components"][0]["repositories"][0]["tags"] == ["v1-3"]
     assert snapshot["components"][1]["repositories"][0]["tags"] == ["v1-3"]
 
 
-def test_process_components_no_components_is_a_noop() -> None:
+def test_process_components_no_components_is_a_noop(executor: ThreadPoolExecutor) -> None:
     """An empty components list does not raise."""
     snapshot: dict = {"components": []}
     apply_mapping.process_components(
@@ -1785,6 +1865,7 @@ def test_process_components_no_components_is_a_noop() -> None:
         get_arch_fn=_fake_get_arch(),
         format_date_fn=_fake_format_date,
         current_timestamp_fn=lambda: "NOW",
+        executor=executor,
     )
     assert snapshot["components"] == []
 
@@ -1798,19 +1879,23 @@ def _write_json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
-def test_apply_mapping_missing_snapshot_file_raises(tmp_path: Path) -> None:
+def test_apply_mapping_missing_snapshot_file_raises(
+    tmp_path: Path, executor: ThreadPoolExecutor
+) -> None:
     """A missing snapshot file raises ``FileNotFoundError``."""
     with pytest.raises(FileNotFoundError):
-        apply_mapping.apply_mapping(tmp_path / "missing.json", None)
+        apply_mapping.apply_mapping(tmp_path / "missing.json", None, executor=executor)
 
 
-def test_apply_mapping_no_data_file_returns_false(tmp_path: Path) -> None:
+def test_apply_mapping_no_data_file_returns_false(
+    tmp_path: Path, executor: ThreadPoolExecutor
+) -> None:
     """A missing data file backs up the snapshot and returns False, unchanged."""
     snapshot_path = tmp_path / "snapshot.json"
     original = {"components": [{"name": "comp1"}]}
     _write_json(snapshot_path, original)
 
-    result = apply_mapping.apply_mapping(snapshot_path, None)
+    result = apply_mapping.apply_mapping(snapshot_path, None, executor=executor)
 
     assert result is False
     assert json.loads(snapshot_path.read_text()) == original
@@ -1819,15 +1904,21 @@ def test_apply_mapping_no_data_file_returns_false(tmp_path: Path) -> None:
     assert json.loads(orig_path.read_text()) == original
 
 
-def test_apply_mapping_data_file_not_a_file_returns_false(tmp_path: Path) -> None:
+def test_apply_mapping_data_file_not_a_file_returns_false(
+    tmp_path: Path, executor: ThreadPoolExecutor
+) -> None:
     """A data path pointing at a non-existent file behaves like no data file."""
     snapshot_path = tmp_path / "snapshot.json"
     _write_json(snapshot_path, {"components": []})
-    result = apply_mapping.apply_mapping(snapshot_path, tmp_path / "does-not-exist.json")
+    result = apply_mapping.apply_mapping(
+        snapshot_path, tmp_path / "does-not-exist.json", executor=executor
+    )
     assert result is False
 
 
-def test_apply_mapping_no_mapping_key_returns_false(tmp_path: Path) -> None:
+def test_apply_mapping_no_mapping_key_returns_false(
+    tmp_path: Path, executor: ThreadPoolExecutor
+) -> None:
     """A data file with no 'mapping' key returns False, snapshot unchanged."""
     snapshot_path = tmp_path / "snapshot.json"
     data_path = tmp_path / "data.json"
@@ -1835,26 +1926,30 @@ def test_apply_mapping_no_mapping_key_returns_false(tmp_path: Path) -> None:
     _write_json(snapshot_path, original)
     _write_json(data_path, {"not_mapping": {}})
 
-    result = apply_mapping.apply_mapping(snapshot_path, data_path)
+    result = apply_mapping.apply_mapping(snapshot_path, data_path, executor=executor)
 
     assert result is False
     assert json.loads(snapshot_path.read_text()) == original
 
 
-def test_apply_mapping_empty_result_without_fail_on_empty(tmp_path: Path) -> None:
+def test_apply_mapping_empty_result_without_fail_on_empty(
+    tmp_path: Path, executor: ThreadPoolExecutor
+) -> None:
     """No overlapping components produces an empty result without raising by default."""
     snapshot_path = tmp_path / "snapshot.json"
     data_path = tmp_path / "data.json"
     _write_json(snapshot_path, {"components": [{"name": "not-in-mapping"}]})
     _write_json(data_path, {"mapping": {"components": [{"name": "not-in-snapshot"}]}})
 
-    result = apply_mapping.apply_mapping(snapshot_path, data_path)
+    result = apply_mapping.apply_mapping(snapshot_path, data_path, executor=executor)
 
     assert result is True
     assert json.loads(snapshot_path.read_text())["components"] == []
 
 
-def test_apply_mapping_empty_result_with_fail_on_empty_raises(tmp_path: Path) -> None:
+def test_apply_mapping_empty_result_with_fail_on_empty_raises(
+    tmp_path: Path, executor: ThreadPoolExecutor
+) -> None:
     """fail_on_empty_result=True raises when the merge produces zero components."""
     snapshot_path = tmp_path / "snapshot.json"
     data_path = tmp_path / "data.json"
@@ -1862,10 +1957,14 @@ def test_apply_mapping_empty_result_with_fail_on_empty_raises(tmp_path: Path) ->
     _write_json(data_path, {"mapping": {"components": [{"name": "not-in-snapshot"}]}})
 
     with pytest.raises(ValueError, match="Resulting snapshot contains 0 components"):
-        apply_mapping.apply_mapping(snapshot_path, data_path, fail_on_empty_result=True)
+        apply_mapping.apply_mapping(
+            snapshot_path, data_path, fail_on_empty_result=True, executor=executor
+        )
 
 
-def test_apply_mapping_full_merge_writes_snapshot(tmp_path: Path) -> None:
+def test_apply_mapping_full_merge_writes_snapshot(
+    tmp_path: Path, executor: ThreadPoolExecutor
+) -> None:
     """A full merge processes components and writes the result back to snapshot_path."""
     snapshot_path = tmp_path / "snapshot.json"
     data_path = tmp_path / "data.json"
@@ -1899,6 +1998,7 @@ def test_apply_mapping_full_merge_writes_snapshot(tmp_path: Path) -> None:
         get_arch_fn=_fake_get_arch(),
         format_date_fn=_fake_format_date,
         current_timestamp_fn=lambda: "NOW",
+        executor=executor,
     )
 
     assert result is True
@@ -1908,6 +2008,7 @@ def test_apply_mapping_full_merge_writes_snapshot(tmp_path: Path) -> None:
 
 def test_apply_mapping_fail_on_empty_result_false_with_components_does_not_raise(
     tmp_path: Path,
+    executor: ThreadPoolExecutor,
 ) -> None:
     """fail_on_empty_result=True does not raise when the result is non-empty."""
     snapshot_path = tmp_path / "snapshot.json"
@@ -1940,6 +2041,7 @@ def test_apply_mapping_fail_on_empty_result_false_with_components_does_not_raise
         get_arch_fn=_fake_get_arch(),
         format_date_fn=_fake_format_date,
         current_timestamp_fn=lambda: "NOW",
+        executor=executor,
     )
     assert result is True
 
@@ -1958,6 +2060,7 @@ def test_parse_args_defaults() -> None:
     assert args.data_file == "data.json"
     assert args.fail_on_empty_result is False
     assert args.add_implicit_timestamp_tag is False
+    assert args.concurrent_limit == 3
 
 
 def test_parse_args_boolean_flags_parsed() -> None:
@@ -1972,10 +2075,13 @@ def test_parse_args_boolean_flags_parsed() -> None:
             "True",
             "--add-implicit-timestamp-tag",
             "TRUE",
+            "--concurrent-limit",
+            "2",
         ]
     )
     assert args.fail_on_empty_result is True
     assert args.add_implicit_timestamp_tag is True
+    assert args.concurrent_limit == 2
 
 
 def test_parse_args_missing_required_raises_system_exit() -> None:
@@ -2012,6 +2118,32 @@ def test_main_writes_mapped_result(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
     assert exit_code == 0
     assert result_path.read_text(encoding="utf-8") == "false"
+
+
+def test_main_uses_concurrent_limit_for_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """main() creates its executor with the requested component limit."""
+    monkeypatch.delenv("CA_CERT_PATH", raising=False)
+    snapshot_path = tmp_path / "snapshot.json"
+    data_path = tmp_path / "data.json"
+    result_path = tmp_path / "result.txt"
+    _write_json(snapshot_path, {"components": []})
+    monkeypatch.setenv("RESULT_MAPPED", str(result_path))
+
+    with mock.patch(f"{TASK}.ThreadPoolExecutor") as executor_class:
+        apply_mapping.main(
+            [
+                "--snapshot-file",
+                str(snapshot_path),
+                "--data-file",
+                str(data_path),
+                "--concurrent-limit",
+                "2",
+            ]
+        )
+
+    executor_class.assert_called_once_with(max_workers=2)
 
 
 def test_main_calls_setup_ca_cert(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
