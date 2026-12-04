@@ -17,7 +17,7 @@ from release_service_utils.helpers.direct_sign_generic import direct_sign_generi
 from release_service_utils.helpers.logger import logger
 
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
-ARTIFACT = re.compile(r"oci://[^\s=@]+@sha256:[0-9a-f]{64}\Z")
+ARTIFACT = re.compile(r"oci:[^\s=@]+@sha256:[0-9a-f]{64}\Z")
 METHODS = {"payloads": "gpgsign", "checksums": "gpgsign"}
 CLIENT_TYPES = {"ocp", "ocp-dev-preview"}
 TEST_KEY = "redhate2etesting"
