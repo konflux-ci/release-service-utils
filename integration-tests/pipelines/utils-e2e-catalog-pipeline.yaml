@@ -89,7 +89,7 @@ spec:
             type: string
         steps:
           - name: extract
-            image: quay.io/konflux-ci/release-service-utils@sha256:b8c02f850d49601f29874eba71a32282494a1ce2a809c3b5a2ce457df4409907
+            image: quay.io/konflux-ci/release-service-utils@sha256:2f7e5a24850d5047739240f3faf373bbb8c789a48fe9511c92a850f2d52333b8
             env:
               - name: "SNAPSHOT_JSON"
                 value: "$(params.SNAPSHOT)"
