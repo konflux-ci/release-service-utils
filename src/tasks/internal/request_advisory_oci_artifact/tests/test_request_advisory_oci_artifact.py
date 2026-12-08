@@ -16,6 +16,7 @@ def _params(result_path: Path) -> task.TaskParams:
     """Return representative task parameters using *result_path*."""
     return task.TaskParams(
         advisory_url="https://example.test/advisory.yaml",
+        advisory_environment="staging",
         request_timeout="2700",
         pipeline_run_uid="pipeline-run-uid",
         task_git_url="https://example.test/catalog.git",
@@ -60,6 +61,54 @@ def test_run_writes_advisory_oci_artifact_and_creates_expected_request(tmp_path:
     fetch.assert_called_once_with("request-123")
 
 
+def test_run_uses_e2e_advisory_secret_for_e2e_environment(tmp_path: Path) -> None:
+    """E2E readback uses the e2e advisory repository credentials."""
+    result_path = tmp_path / "advisory-oci-artifact"
+    params = task.TaskParams(
+        advisory_url="https://example.test/advisory.yaml",
+        advisory_environment="e2e",
+        request_timeout="2700",
+        pipeline_run_uid="pipeline-run-uid",
+        task_git_url="https://example.test/catalog.git",
+        task_git_revision="development",
+        advisory_oci_artifact_result=result_path,
+    )
+    with (
+        mock.patch.object(
+            task.internal_request, "create", return_value="request-123"
+        ) as create,
+        mock.patch.object(
+            task.internal_request,
+            "fetch_results",
+            return_value={
+                "result": "Success",
+                "advisory_oci_artifact": "oci:quay.io/example/advisory@sha256:abc",
+            },
+        ),
+    ):
+        task.run_request_advisory_oci_artifact(params)
+
+    assert (
+        create.call_args.kwargs["params"]["advisory_secret_name"]
+        == "create-advisory-e2e-secret"
+    )
+
+
+def test_run_rejects_unsupported_advisory_environment(tmp_path: Path) -> None:
+    """Reject typos before the shared resolver can fall through to prod."""
+    params = task.TaskParams(
+        advisory_url="https://example.test/advisory.yaml",
+        advisory_environment="prod",
+        request_timeout="2700",
+        pipeline_run_uid="pipeline-run-uid",
+        task_git_url="https://example.test/catalog.git",
+        task_git_revision="development",
+        advisory_oci_artifact_result=tmp_path / "result",
+    )
+    with pytest.raises(ValueError, match="Unsupported advisory environment 'prod'"):
+        task.run_request_advisory_oci_artifact(params)
+
+
 def test_run_raises_when_internal_request_result_is_not_success(tmp_path: Path) -> None:
     """Failed InternalRequest results retain the catalog task's failure behavior."""
     with (
@@ -102,12 +151,23 @@ def test_main_reads_tekton_environment_and_writes_success_result(
     monkeypatch.setenv("PARAM_PIPELINE_RUN_UID", "pipeline-run-uid")
     monkeypatch.setenv("PARAM_TASK_GIT_URL", "https://example.test/catalog.git")
     monkeypatch.setenv("PARAM_TASK_GIT_REVISION", "development")
+    monkeypatch.setenv("PARAM_ADVISORY_ENVIRONMENT", "e2e")
     with mock.patch.object(task, "run_request_advisory_oci_artifact") as run:
         assert task.main() == 0
 
     assert artifact_result_path.read_text(encoding="utf-8") == ""
     assert result_path.read_text(encoding="utf-8") == "Success"
-    assert run.call_args.args[0] == _params(artifact_result_path)
+    expected_params = _params(artifact_result_path)
+    expected_params = task.TaskParams(
+        advisory_url=expected_params.advisory_url,
+        advisory_environment="e2e",
+        request_timeout=expected_params.request_timeout,
+        pipeline_run_uid=expected_params.pipeline_run_uid,
+        task_git_url=expected_params.task_git_url,
+        task_git_revision=expected_params.task_git_revision,
+        advisory_oci_artifact_result=expected_params.advisory_oci_artifact_result,
+    )
+    assert run.call_args.args[0] == expected_params
 
 
 def test_main_writes_failure_result_and_exits_successfully(
