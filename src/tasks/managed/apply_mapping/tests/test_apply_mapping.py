@@ -605,41 +605,162 @@ def test_ensure_implicit_timestamp_value_empty_timestamp_raises() -> None:
 
 
 # ---------------------------------------------------------------------------
+# check_version_mismatch
+# ---------------------------------------------------------------------------
+
+
+def test_check_version_mismatch_all_versioned_passes() -> None:
+    """A name versioned in both lists does not raise."""
+    original = [{"name": "comp1", "version": "stable"}]
+    mapping = [{"name": "comp1", "version": "stable"}]
+    apply_mapping.check_version_mismatch(original, mapping)
+
+
+def test_check_version_mismatch_all_unversioned_passes() -> None:
+    """A name unversioned in both lists does not raise."""
+    original = [{"name": "comp1"}]
+    mapping = [{"name": "comp1"}]
+    apply_mapping.check_version_mismatch(original, mapping)
+
+
+def test_check_version_mismatch_name_only_in_one_list_passes() -> None:
+    """A name present in only one list is ignored it is dropped, not an error."""
+    original = [{"name": "comp1", "version": "stable"}]
+    mapping = [{"name": "comp2"}]
+    apply_mapping.check_version_mismatch(original, mapping)
+
+
+def test_check_version_mismatch_versioned_snapshot_unversioned_mapping_raises() -> None:
+    """A name versioned in the Snapshot but not in data.mapping.components raises."""
+    original = [{"name": "comp1", "version": "stable"}]
+    mapping = [{"name": "comp1"}]
+    with pytest.raises(ValueError, match="not in data.mapping.components"):
+        apply_mapping.check_version_mismatch(original, mapping)
+
+
+def test_check_version_mismatch_unversioned_snapshot_versioned_mapping_raises() -> None:
+    """A name unversioned in the Snapshot but versioned in the mapping raises."""
+    original = [{"name": "comp1"}]
+    mapping = [{"name": "comp1", "version": "stable"}]
+    with pytest.raises(ValueError, match="not in data.mapping.components"):
+        apply_mapping.check_version_mismatch(original, mapping)
+
+
+def test_check_version_mismatch_raises_even_when_another_component_matches() -> None:
+    """The mismatch is caught even though another component matches cleanly."""
+    original = [
+        {"name": "app", "version": "stable"},
+        {"name": "other", "version": "stable"},
+    ]
+    mapping = [
+        {"name": "app"},
+        {"name": "other", "version": "stable"},
+    ]
+    with pytest.raises(ValueError, match="not in data.mapping.components"):
+        apply_mapping.check_version_mismatch(original, mapping)
+
+
+# ---------------------------------------------------------------------------
 # merge_components
 # ---------------------------------------------------------------------------
 
 
 def test_merge_components_keeps_only_components_in_both() -> None:
-    """Components present in only one list are dropped."""
-    original = [{"name": "comp1"}, {"name": "only-in-snapshot"}]
-    mapping = [{"name": "comp1"}, {"name": "only-in-mapping"}]
+    """Components present in only one list are dropped, matched by name and version."""
+    original = [
+        {"name": "comp1", "version": "stable"},
+        {"name": "comp1", "version": "nightly"},
+        {"name": "only-in-snapshot", "version": "stable"},
+    ]
+    mapping = [
+        {"name": "comp1", "version": "stable"},
+        {"name": "comp1", "version": "nightly"},
+        {"name": "only-in-mapping", "version": "stable"},
+    ]
     result = apply_mapping.merge_components(original, mapping)
-    assert [c["name"] for c in result] == ["comp1"]
+    assert [(c["name"], c["version"]) for c in result] == [
+        ("comp1", "nightly"),
+        ("comp1", "stable"),
+    ]
 
 
 def test_merge_components_mapping_overrides_original() -> None:
-    """Mapping values win over original values for matching scalar keys."""
-    original = [{"name": "comp1", "containerImage": "old@sha256:aaa"}]
-    mapping = [{"name": "comp1", "containerImage": "new@sha256:bbb"}]
+    """Mapping values win over original values for matching scalar keys, per version."""
+    original = [
+        {"name": "comp1", "version": "stable", "containerImage": "old-stable@sha256:aaa"},
+        {"name": "comp1", "version": "nightly", "containerImage": "old-nightly@sha256:bbb"},
+    ]
+    mapping = [
+        {"name": "comp1", "version": "stable", "containerImage": "new-stable@sha256:ccc"},
+        {"name": "comp1", "version": "nightly", "containerImage": "new-nightly@sha256:ddd"},
+    ]
     result = apply_mapping.merge_components(original, mapping)
-    assert result == [{"name": "comp1", "containerImage": "new@sha256:bbb"}]
+    assert result == [
+        {"name": "comp1", "version": "nightly", "containerImage": "new-nightly@sha256:ddd"},
+        {"name": "comp1", "version": "stable", "containerImage": "new-stable@sha256:ccc"},
+    ]
 
 
 def test_merge_components_preserves_original_only_keys() -> None:
-    """Keys present only on the original side (e.g. source) are preserved."""
-    original = [{"name": "comp1", "source": {"git": {"revision": "myrev"}}}]
-    mapping = [{"name": "comp1", "repositories": [{"url": "registry.io/repo"}]}]
+    """Keys present only on the original side (e.g. source) are preserved, per version."""
+    original = [
+        {"name": "comp1", "version": "stable", "source": {"git": {"revision": "stable-rev"}}},
+        {
+            "name": "comp1",
+            "version": "nightly",
+            "source": {"git": {"revision": "nightly-rev"}},
+        },
+    ]
+    mapping = [
+        {
+            "name": "comp1",
+            "version": "stable",
+            "repositories": [{"url": "registry.io/stable"}],
+        },
+        {
+            "name": "comp1",
+            "version": "nightly",
+            "repositories": [{"url": "registry.io/nightly"}],
+        },
+    ]
     result = apply_mapping.merge_components(original, mapping)
-    assert result[0]["source"] == {"git": {"revision": "myrev"}}
-    assert result[0]["repositories"] == [{"url": "registry.io/repo"}]
+    assert result == [
+        {
+            "name": "comp1",
+            "version": "nightly",
+            "source": {"git": {"revision": "nightly-rev"}},
+            "repositories": [{"url": "registry.io/nightly"}],
+        },
+        {
+            "name": "comp1",
+            "version": "stable",
+            "source": {"git": {"revision": "stable-rev"}},
+            "repositories": [{"url": "registry.io/stable"}],
+        },
+    ]
 
 
-def test_merge_components_sorted_by_name() -> None:
-    """Merged components are ordered alphabetically by name."""
-    original = [{"name": "zeta"}, {"name": "alpha"}]
-    mapping = [{"name": "zeta"}, {"name": "alpha"}]
+def test_merge_components_sorted_by_name_and_version() -> None:
+    """Merged components are ordered by name, then version."""
+    original = [
+        {"name": "zeta", "version": "stable"},
+        {"name": "zeta", "version": "nightly"},
+        {"name": "alpha", "version": "stable"},
+        {"name": "alpha", "version": "nightly"},
+    ]
+    mapping = [
+        {"name": "zeta", "version": "stable"},
+        {"name": "zeta", "version": "nightly"},
+        {"name": "alpha", "version": "stable"},
+        {"name": "alpha", "version": "nightly"},
+    ]
     result = apply_mapping.merge_components(original, mapping)
-    assert [c["name"] for c in result] == ["alpha", "zeta"]
+    assert [(c["name"], c["version"]) for c in result] == [
+        ("alpha", "nightly"),
+        ("alpha", "stable"),
+        ("zeta", "nightly"),
+        ("zeta", "stable"),
+    ]
 
 
 def test_merge_components_empty_inputs() -> None:
@@ -649,18 +770,59 @@ def test_merge_components_empty_inputs() -> None:
 
 def test_merge_components_missing_name_raises() -> None:
     """A component with no ``name`` key raises ``ValueError`` instead of merging silently."""
-    original = [{"containerImage": "a@sha256:aaa"}]
-    mapping = [{"containerImage": "b@sha256:bbb"}]
+    original = [{"version": "stable", "containerImage": "a@sha256:aaa"}]
+    mapping = [{"version": "stable", "containerImage": "b@sha256:bbb"}]
     with pytest.raises(ValueError, match="missing a valid 'name' field"):
         apply_mapping.merge_components(original, mapping)
 
 
 def test_merge_components_empty_string_name_raises() -> None:
     """A component with an empty string ``name`` raises ``ValueError``."""
-    original = [{"name": "", "containerImage": "a@sha256:aaa"}]
-    mapping = [{"name": "comp1"}]
+    original = [{"name": "", "version": "stable", "containerImage": "a@sha256:aaa"}]
+    mapping = [{"name": "comp1", "version": "stable"}]
     with pytest.raises(ValueError, match="missing a valid 'name' field"):
         apply_mapping.merge_components(original, mapping)
+
+
+# Backward compatibility: This can be removed once every component
+# moves to having a version.
+def test_merge_components_keeps_only_components_in_both_without_version() -> None:
+    """Same as test_merge_components_keeps_only_components_in_both, no version."""
+    original = [{"name": "comp1"}, {"name": "only-in-snapshot"}]
+    mapping = [{"name": "comp1"}, {"name": "only-in-mapping"}]
+    result = apply_mapping.merge_components(original, mapping)
+    assert [c["name"] for c in result] == ["comp1"]
+
+
+# Backward compatibility: This can be removed once every component
+# moves to having a version.
+def test_merge_components_mapping_overrides_original_without_version() -> None:
+    """Same as test_merge_components_mapping_overrides_original, no version."""
+    original = [{"name": "comp1", "containerImage": "old@sha256:aaa"}]
+    mapping = [{"name": "comp1", "containerImage": "new@sha256:bbb"}]
+    result = apply_mapping.merge_components(original, mapping)
+    assert result == [{"name": "comp1", "containerImage": "new@sha256:bbb"}]
+
+
+# Backward compatibility: This can be removed once every component
+# moves to having a version.
+def test_merge_components_preserves_original_only_keys_without_version() -> None:
+    """Same as test_merge_components_preserves_original_only_keys, no version."""
+    original = [{"name": "comp1", "source": {"git": {"revision": "myrev"}}}]
+    mapping = [{"name": "comp1", "repositories": [{"url": "registry.io/repo"}]}]
+    result = apply_mapping.merge_components(original, mapping)
+    assert result[0]["source"] == {"git": {"revision": "myrev"}}
+    assert result[0]["repositories"] == [{"url": "registry.io/repo"}]
+
+
+# Backward compatibility: This can be removed once every component
+# moves to having a version.
+def test_merge_components_sorted_by_name_without_version() -> None:
+    """Same as test_merge_components_sorted_by_name_and_version, no version."""
+    original = [{"name": "zeta"}, {"name": "alpha"}]
+    mapping = [{"name": "zeta"}, {"name": "alpha"}]
+    result = apply_mapping.merge_components(original, mapping)
+    assert [c["name"] for c in result] == ["alpha", "zeta"]
 
 
 # ---------------------------------------------------------------------------
@@ -748,6 +910,7 @@ def test_extract_manifest_info_oci_version_falls_back_to_labels() -> None:
 def _base_component(**overrides: Any) -> dict:
     component = {
         "name": "comp1",
+        "version": "stable",
         "containerImage": f"registry.io/repo@{_sha256('abcdef1234567890')}",
         "repositories": [{"url": "registry.io/dest", "tags": ["latest"]}],
     }
@@ -1807,7 +1970,7 @@ def test_apply_mapping_missing_snapshot_file_raises(tmp_path: Path) -> None:
 def test_apply_mapping_no_data_file_returns_false(tmp_path: Path) -> None:
     """A missing data file backs up the snapshot and returns False, unchanged."""
     snapshot_path = tmp_path / "snapshot.json"
-    original = {"components": [{"name": "comp1"}]}
+    original = {"components": [{"name": "comp1", "version": "stable"}]}
     _write_json(snapshot_path, original)
 
     result = apply_mapping.apply_mapping(snapshot_path, None)
@@ -1831,7 +1994,7 @@ def test_apply_mapping_no_mapping_key_returns_false(tmp_path: Path) -> None:
     """A data file with no 'mapping' key returns False, snapshot unchanged."""
     snapshot_path = tmp_path / "snapshot.json"
     data_path = tmp_path / "data.json"
-    original = {"components": [{"name": "comp1"}]}
+    original = {"components": [{"name": "comp1", "version": "stable"}]}
     _write_json(snapshot_path, original)
     _write_json(data_path, {"not_mapping": {}})
 
@@ -1845,8 +2008,13 @@ def test_apply_mapping_empty_result_without_fail_on_empty(tmp_path: Path) -> Non
     """No overlapping components produces an empty result without raising by default."""
     snapshot_path = tmp_path / "snapshot.json"
     data_path = tmp_path / "data.json"
-    _write_json(snapshot_path, {"components": [{"name": "not-in-mapping"}]})
-    _write_json(data_path, {"mapping": {"components": [{"name": "not-in-snapshot"}]}})
+    _write_json(
+        snapshot_path, {"components": [{"name": "not-in-mapping", "version": "stable"}]}
+    )
+    _write_json(
+        data_path,
+        {"mapping": {"components": [{"name": "not-in-snapshot", "version": "stable"}]}},
+    )
 
     result = apply_mapping.apply_mapping(snapshot_path, data_path)
 
@@ -1858,15 +2026,103 @@ def test_apply_mapping_empty_result_with_fail_on_empty_raises(tmp_path: Path) ->
     """fail_on_empty_result=True raises when the merge produces zero components."""
     snapshot_path = tmp_path / "snapshot.json"
     data_path = tmp_path / "data.json"
-    _write_json(snapshot_path, {"components": [{"name": "not-in-mapping"}]})
-    _write_json(data_path, {"mapping": {"components": [{"name": "not-in-snapshot"}]}})
+    _write_json(
+        snapshot_path, {"components": [{"name": "not-in-mapping", "version": "stable"}]}
+    )
+    _write_json(
+        data_path,
+        {"mapping": {"components": [{"name": "not-in-snapshot", "version": "stable"}]}},
+    )
 
     with pytest.raises(ValueError, match="Resulting snapshot contains 0 components"):
         apply_mapping.apply_mapping(snapshot_path, data_path, fail_on_empty_result=True)
 
 
+def test_apply_mapping_version_mismatch_with_fail_on_empty_raises(tmp_path: Path) -> None:
+    """A name match with mismatched versions still raises, listing both sides' versions."""
+    snapshot_path = tmp_path / "snapshot.json"
+    data_path = tmp_path / "data.json"
+    _write_json(snapshot_path, {"components": [{"name": "comp1", "version": "stable"}]})
+    _write_json(
+        data_path, {"mapping": {"components": [{"name": "comp1", "version": "nightly"}]}}
+    )
+
+    with pytest.raises(
+        ValueError, match="Resulting snapshot contains 0 components"
+    ) as exc_info:
+        apply_mapping.apply_mapping(snapshot_path, data_path, fail_on_empty_result=True)
+
+    assert "('comp1', 'stable')" in str(exc_info.value)
+    assert "('comp1', 'nightly')" in str(exc_info.value)
+
+
 def test_apply_mapping_full_merge_writes_snapshot(tmp_path: Path) -> None:
-    """A full merge processes components and writes the result back to snapshot_path."""
+    """A full merge processes components, per version, and writes the result back."""
+    snapshot_path = tmp_path / "snapshot.json"
+    data_path = tmp_path / "data.json"
+    _write_json(
+        snapshot_path,
+        {
+            "components": [
+                {
+                    "name": "comp1",
+                    "version": "stable",
+                    "containerImage": f"registry.io/repo@{_sha256('abc123')}",
+                },
+                {
+                    "name": "comp1",
+                    "version": "nightly",
+                    "containerImage": f"registry.io/repo@{_sha256('def456')}",
+                },
+            ]
+        },
+    )
+    _write_json(
+        data_path,
+        {
+            "mapping": {
+                "components": [
+                    {
+                        "name": "comp1",
+                        "version": "stable",
+                        "repositories": [
+                            {"url": "registry.io/dest", "tags": ["static-stable"]}
+                        ],
+                    },
+                    {
+                        "name": "comp1",
+                        "version": "nightly",
+                        "repositories": [
+                            {"url": "registry.io/dest", "tags": ["static-nightly"]}
+                        ],
+                    },
+                ]
+            }
+        },
+    )
+
+    result = apply_mapping.apply_mapping(
+        snapshot_path,
+        data_path,
+        inspect_fn=_fake_inspect({}, {}),
+        list_tags_fn=_fake_list_tags({}),
+        get_arch_fn=_fake_get_arch(),
+        format_date_fn=_fake_format_date,
+        current_timestamp_fn=lambda: "NOW",
+    )
+
+    assert result is True
+    snapshot = json.loads(snapshot_path.read_text())
+    assert [(c["version"], c["repositories"][0]["tags"]) for c in snapshot["components"]] == [
+        ("nightly", ["static-nightly"]),
+        ("stable", ["static-stable"]),
+    ]
+
+
+# Backward compatibility: This can be removed once every component
+# moves to having a version.
+def test_apply_mapping_full_merge_writes_snapshot_without_version(tmp_path: Path) -> None:
+    """Same as test_apply_mapping_full_merge_writes_snapshot, no version."""
     snapshot_path = tmp_path / "snapshot.json"
     data_path = tmp_path / "data.json"
     _write_json(
@@ -1916,7 +2172,11 @@ def test_apply_mapping_fail_on_empty_result_false_with_components_does_not_raise
         snapshot_path,
         {
             "components": [
-                {"name": "comp1", "containerImage": f"registry.io/repo@{_sha256('abc')}"}
+                {
+                    "name": "comp1",
+                    "version": "stable",
+                    "containerImage": f"registry.io/repo@{_sha256('abc')}",
+                }
             ]
         },
     )
@@ -1925,7 +2185,11 @@ def test_apply_mapping_fail_on_empty_result_false_with_components_does_not_raise
         {
             "mapping": {
                 "components": [
-                    {"name": "comp1", "repositories": [{"url": "registry.io/dest"}]}
+                    {
+                        "name": "comp1",
+                        "version": "stable",
+                        "repositories": [{"url": "registry.io/dest"}],
+                    }
                 ]
             }
         },

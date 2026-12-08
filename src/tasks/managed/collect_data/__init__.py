@@ -9,6 +9,7 @@ validate disallowed data key sources; and write JSON files plus Tekton results.
 from .collect_data import (  # noqa: F401
     CollectDataResult,
     check_data_key_sources,
+    check_mixed_component_versions,
     collect,
     flatten_collectors,
     main,
