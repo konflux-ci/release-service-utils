@@ -1034,8 +1034,9 @@ def test_run_create_advisory_captures_main_sha_before_initial_walk(
     assert sync_finish.call_args.kwargs["skip_if_main_sha"] == "pre-walk-sha"
 
 
+@pytest.mark.parametrize("already_reserved", [False, True])
 def test_run_create_advisory_full_create_path(
-    tmp_path: Path, creds: gitlab.GitLabCredentials
+    tmp_path: Path, creds: gitlab.GitLabCredentials, already_reserved: bool
 ) -> None:
     """Run the full create path when idempotency does not apply."""
     secret = tmp_path / "gitlab"
@@ -1087,9 +1088,16 @@ def test_run_create_advisory_full_create_path(
         ),
         mock.patch(
             f"{TASK}.create_advisory._resolve_live_id_number",
-            return_value=42,
+            side_effect=[42, 43],
+        ) as reserve,
+        mock.patch(
+            f"{TASK}.create_advisory._ensure_advisory_number_unused",
+            side_effect=(
+                [create_advisory.create_advisory._AdvisoryIDAlreadyUsed("used"), None]
+                if already_reserved
+                else [None]
+            ),
         ),
-        mock.patch(f"{TASK}.create_advisory._ensure_advisory_number_unused"),
         mock.patch(f"{TASK}.create_advisory._create_new_advisory") as create,
     ):
         create_advisory.create_advisory.run_create_advisory(
@@ -1108,6 +1116,10 @@ def test_run_create_advisory_full_create_path(
             decoded={"type": "RHSA", "content": {"images": []}},
         )
     create.assert_called_once()
+    assert reserve.call_count == (2 if already_reserved else 1)
+    assert create.call_args.kwargs["advisory_number_segment"] == (
+        "0043" if already_reserved else "0042"
+    )
 
 
 def _setup_main_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
@@ -1805,7 +1817,7 @@ def test_finish_from_merged_uses_known_advisory_metadata(
         )
     sync_main.assert_called_once()
     assert push_mr.call_args.kwargs["use_merge_train"] is True
-    assert push_mr.call_args.kwargs["cleanup_on_conflict"] is True
+    assert push_mr.call_args.kwargs["cleanup_on_conflict"] is False
     merge_request.changes.assert_not_called()
     assert out == yaml_repo_path
     assert results["result"].read_text(encoding="utf-8") == "Success"
@@ -1999,6 +2011,11 @@ def test_finish_reused_mr_does_not_cancel_train_even_if_it_queued(
         ("pending_auto_merge", True),
         ("on_train", True),
         ("concurrent_push", True),
+        ("recovery_claimed", True),
+        ("train_collision", True),
+        ("train_collision_unobserved", True),
+        ("train_stale_artifact", True),
+        ("train_other_failure", True),
     ],
 )
 def test_retry_recovers_only_a_confirmed_duplicate_advisory_id(
@@ -2011,6 +2028,12 @@ def test_retry_recovers_only_a_confirmed_duplicate_advisory_id(
     tenant_dir = Path("data/advisories/t" if legacy else "data/t")
     old_path = tenant_dir / ("2026/0123/advisory.yaml" if legacy else "2026/0123.yaml")
     new_path = tenant_dir / ("2026/0124/advisory.yaml" if legacy else "2026/0124.yaml")
+    train_failure = case.startswith("train_")
+    winning_path = (
+        Path("data/advisories/other-tenant/2026/0123/advisory.yaml")
+        if train_failure
+        else old_path
+    )
     image = {"purl": "pkg:oci/candidate@sha256%3A123", "tags": ["candidate"]}
     requested_content = {"images": [image]}
     decoded: dict[str, Any] = {"content": requested_content}
@@ -2023,35 +2046,41 @@ def test_retry_recovers_only_a_confirmed_duplicate_advisory_id(
     def run_git(*args: str, cwd: Path = tmp_path) -> str:
         return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
 
-    def write_advisory(content: dict[str, Any]) -> dict[str, Any]:
+    def write_advisory(path: Path, content: dict[str, Any]) -> dict[str, Any]:
         document = {
             "metadata": {"name": "2026:0123", "ship_date": "2026-12-07T22:49:00Z"},
             "spec": {"type": "RHSA", "content": content},
         }
-        (repo / old_path).parent.mkdir(parents=True, exist_ok=True)
-        (repo / old_path).write_text(yaml.safe_dump(document), encoding="utf-8")
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(yaml.safe_dump(document), encoding="utf-8")
         return document
 
     run_git("init", "--bare", "-b", "main", str(origin))
     run_git("clone", str(origin), str(repo))
     run_git("config", "user.name", "Advisory Bot", cwd=repo)
     run_git("config", "user.email", "advisory-bot@example.com", cwd=repo)
+    run_git("config", "core.hooksPath", ".git/no-hooks", cwd=repo)
     (repo / "schema").mkdir()
     (repo / "schema/advisory.json").write_text(json.dumps(_minimal_schema()), encoding="utf-8")
     run_git("add", "schema", cwd=repo)
     run_git("commit", "-m", "Add schema", cwd=repo)
     run_git("checkout", "-b", branch, cwd=repo)
-    candidate = write_advisory(requested_content)
+    candidate = write_advisory(old_path, requested_content)
     run_git("add", str(old_path), cwd=repo)
     run_git("commit", "-m", "Add candidate advisory", cwd=repo)
     run_git("push", "origin", branch, cwd=repo)
     old_sha = run_git("rev-parse", "HEAD", cwd=repo)
     run_git("checkout", "main", cwd=repo)
-    published = write_advisory({"images": [{"purl": "pkg:oci/winner@sha256%3A456"}]})
-    run_git("add", str(old_path), cwd=repo)
+    published = write_advisory(
+        winning_path, {"images": [{"purl": "pkg:oci/winner@sha256%3A456"}]}
+    )
+    run_git("add", str(winning_path), cwd=repo)
     run_git("commit", "-m", "Publish winning advisory", cwd=repo)
     run_git("push", "origin", "main", cwd=repo)
     winning_sha = run_git("rev-parse", "HEAD", cwd=repo)
+    claim_ref = f"refs/heads/konflux-advisory-recovery-1-{old_sha}"
+    if case == "recovery_claimed":
+        run_git("--git-dir", str(origin), "update-ref", claim_ref, winning_sha)
 
     if case == "unrelated_conflict":
         changed_path = "schema/advisory.json"
@@ -2065,6 +2094,7 @@ def test_retry_recovers_only_a_confirmed_duplicate_advisory_id(
         diff_refs = {"head_sha": sha}
         mr = mock.Mock(
             manager=manager,
+            iid=1,
             web_url="https://gitlab.example.com/g/r/-/merge_requests/1",
             state="merged" if merged else "opened",
             sha=sha,
@@ -2074,13 +2104,18 @@ def test_retry_recovers_only_a_confirmed_duplicate_advisory_id(
             target_project_id=1,
             merge_when_pipeline_succeeds=case == "pending_auto_merge",
             author={"id": 42},
-            detailed_merge_status="conflict" if sha == old_sha else "mergeable",
+            detailed_merge_status=(
+                "conflict" if sha == old_sha and not train_failure else "mergeable"
+            ),
             diff_refs=diff_refs,
         )
         mr.changes.return_value = {
             "diff_refs": diff_refs,
             "changes": [{"new_file": True, "new_path": changed_path}],
         }
+        mr.pipelines.list.return_value = [
+            mock.Mock(id=7, ref="refs/merge-requests/1/train", status="failed")
+        ]
         return mr
 
     manager.get.side_effect = current_mr
@@ -2090,6 +2125,9 @@ def test_retry_recovers_only_a_confirmed_duplicate_advisory_id(
     ) -> None:
         nonlocal merged
         if mr.sha == old_sha:
+            if train_failure:
+                pipeline_id = None if case == "train_collision_unobserved" else "7"
+                raise gitlab.MergeTrainDropped("dropped from merge train", pipeline_id)
             raise gitlab.MergeRequestConflict("merge request has a merge conflict")
         run_git("push", "origin", f"{mr.sha}:main", cwd=repo)
         mr.state = "merged"
@@ -2107,19 +2145,43 @@ def test_retry_recovers_only_a_confirmed_duplicate_advisory_id(
     }
     client = mock.Mock()
     client.http_get.return_value = {"id": 42}
+    project = client.projects.get.return_value
+    job = mock.Mock(id=10)
+    job.name = "other-job" if case == "train_other_failure" else "validate-advisory-live-ids"
+    project.pipelines.get.return_value.jobs.list.return_value = [job]
+    artifact = project.jobs.get.return_value.artifact
+    artifact.return_value = json.dumps(
+        {
+            "version": 1,
+            "source_sha": "stale" if case == "train_stale_artifact" else old_sha,
+            "merge_request_iid": 1,
+            "pipeline_id": 7,
+            "collisions": [
+                {
+                    "advisory_id": "2026:0123",
+                    "path": str(old_path),
+                    "conflicting_paths": [str(winning_path)],
+                }
+            ],
+        }
+    ).encode()
     push_with_lease = task.git.push_branch_with_lease
 
-    def concurrent_push(*args: Any, **kwargs: Any) -> None:
-        run_git("--git-dir", str(origin), "update-ref", f"refs/heads/{branch}", winning_sha)
-        push_with_lease(*args, **kwargs)
+    def concurrent_push(repo_root: Path, update_branch: str, **kwargs: Any) -> None:
+        if update_branch == branch:
+            run_git(
+                "--git-dir", str(origin), "update-ref", f"refs/heads/{branch}", winning_sha
+            )
+        push_with_lease(repo_root, update_branch, **kwargs)
 
+    recovered = case in ("recover", "train_collision", "train_collision_unobserved")
     with (
         mock.patch.object(task.gitlab, "configure_git_oauth2_auth"),
         mock.patch.object(task.gitlab, "export_env_for_image_helpers"),
         mock.patch.object(task.gitlab, "client_from_credentials", return_value=client),
         mock.patch.object(
             task.gitlab, "find_open_merge_request_by_source_branch", side_effect=current_mr
-        ),
+        ) as find_merge_request,
         mock.patch.object(
             task.gitlab, "push_merge_request_to_main", side_effect=merge_advisory
         ),
@@ -2146,9 +2208,10 @@ def test_retry_recovers_only_a_confirmed_duplicate_advisory_id(
             stack.enter_context(
                 pytest.raises(ValueError, match="requested advisory ID 2026:0123")
             )
-        elif case != "recover":
-            stack.enter_context(pytest.raises(RuntimeError, match="has a merge conflict"))
-        task.run_create_advisory(
+        elif not recovered:
+            message = "dropped from merge train" if train_failure else "has a merge conflict"
+            stack.enter_context(pytest.raises(RuntimeError, match=message))
+        run_args = dict(
             advisory_secret=tmp_path / "gitlab",
             errata_mount=tmp_path / "errata",
             stderr_path=tmp_path / "errors.log",
@@ -2163,10 +2226,22 @@ def test_retry_recovers_only_a_confirmed_duplicate_advisory_id(
             },
             decoded=decoded,
         )
+        task.run_create_advisory(**run_args)
+        if recovered:
+            result_paths["result"].unlink()
+            task.run_create_advisory(**run_args)
+            find_merge_request.assert_called_once()
 
-    assert yaml.safe_load(run_git("show", f"origin/main:{old_path}", cwd=repo)) == published
+    assert (
+        yaml.safe_load(run_git("show", f"origin/main:{winning_path}", cwd=repo)) == published
+    )
     new_tip = run_git("--git-dir", str(origin), "rev-parse", branch)
-    if case == "recover":
+    assert bool(run_git("--git-dir", str(origin), "for-each-ref", claim_ref)) == (
+        case == "recovery_claimed"
+    )
+    if recovered:
+        if train_failure:
+            artifact.assert_called_once()
         reserve.assert_called_once()
         assert new_tip != old_sha
         candidate["metadata"]["name"] = "2026:0124"
@@ -4610,6 +4685,7 @@ def test_dropped_owned_train_requeue_failure_does_not_cancel_replacement(
     [
         ("data/advisories/other/2025/0042/advisory.yaml", True),
         ("data/other/2025/0042.yaml", True),
+        ("data/other/2025/42.yaml", True),
         ("data/other/2025/00420.yaml", False),
         ("data/other/2024/0042.yaml", False),
         ("data/other/2025/0042.json", False),

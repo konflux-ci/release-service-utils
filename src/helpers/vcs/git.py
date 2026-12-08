@@ -620,10 +620,11 @@ def push_branch_with_lease(
     branch: str,
     *,
     expected_sha: str,
+    revision: str = "HEAD",
     remote: str = "origin",
     stderr_path: Path | None = None,
 ) -> None:
-    """Push HEAD to a branch only if its remote tip is the expected SHA."""
+    """Push a revision to a branch only if its remote tip is the expected SHA."""
     ref_name = f"refs/heads/{branch}"
     _run_git_cmd(
         [
@@ -631,10 +632,41 @@ def push_branch_with_lease(
             "push",
             f"--force-with-lease={ref_name}:{expected_sha}",
             remote,
-            f"HEAD:refs/heads/{branch}",
+            f"{revision}:{ref_name}",
         ],
         cwd=repo_dir,
         stderr_path=stderr_path,
+    )
+
+
+def delete_branch_with_lease(
+    repo_dir: Path, branch: str, *, expected_sha: str, stderr_path: Path | None = None
+) -> None:
+    """Delete an origin branch only if it still points at the expected SHA."""
+    push_branch_with_lease(
+        repo_dir, branch, expected_sha=expected_sha, revision="", stderr_path=stderr_path
+    )
+
+
+def create_empty_commit(
+    repo_dir: Path, parent: str, message: str, *, stderr_path: Path | None = None
+) -> str:
+    """Create a commit with the parent's tree without changing the checkout."""
+    return _run_git_cmd(
+        ["git", "commit-tree", f"{parent}^{{tree}}", "-p", parent, "-m", message],
+        cwd=repo_dir,
+        stderr_path=stderr_path,
+    ).stdout.strip()
+
+
+def commit_timestamp(repo_dir: Path, revision: str, *, stderr_path: Path | None = None) -> int:
+    """Return the commit timestamp as seconds since the Unix epoch."""
+    return int(
+        _run_git_cmd(
+            ["git", "show", "-s", "--format=%ct", revision],
+            cwd=repo_dir,
+            stderr_path=stderr_path,
+        ).stdout
     )
 
 

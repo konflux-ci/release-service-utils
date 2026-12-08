@@ -52,6 +52,8 @@ from release_service_utils.helpers import tekton
 from release_service_utils.helpers.vcs import git
 from release_service_utils.helpers.vcs import gitlab
 
+from . import advisory_recovery
+
 PROG = "create_advisory.py"
 ADVISORY_TEMPLATE_PATH = Path("/home/templates/advisory.yaml.jinja")
 # Shared wait budget for every MR open/merge poll in one task run. Must stay
@@ -67,12 +69,8 @@ _GITLAB_API_SCOPE_HINT = (
 )
 
 
-class _AdvisoryMergeConflict(RuntimeError):
-    """Keep the refreshed MR revision available for advisory recovery."""
-
-    def __init__(self, message: str, merge_request: Any) -> None:
-        super().__init__(message)
-        self.merge_request = merge_request
+class _AdvisoryIDAlreadyUsed(ValueError):
+    """Signal an advisory ID collision already present on main."""
 
 
 def _timeout_seconds_until(deadline: float) -> float:
@@ -426,9 +424,10 @@ def _ensure_advisory_number_unused(
 ) -> None:
     # Another pipeline may have pushed the same year/number.
     # Sparse clone may not list every tenant path.
+    number_pattern = rf"0*{int(advisory_number_segment)}"
     pattern = (
-        rf"^data/(?:advisories/[^/]+/{year}/{advisory_number_segment}/advisory\.yaml"
-        rf"|[^/]+/{year}/{advisory_number_segment}\.yaml)$"
+        rf"^data/(?:advisories/[^/]+/{year}/{number_pattern}/advisory\.yaml"
+        rf"|[^/]+/{year}/{number_pattern}\.yaml)$"
     )
     if git.origin_main_has_path_matching(
         repo_root,
@@ -437,7 +436,7 @@ def _ensure_advisory_number_unused(
         stderr_path=stderr_path,
     ):
         msg = f"An advisory with number {advisory_number_segment} already exists"
-        raise ValueError(msg)
+        raise _AdvisoryIDAlreadyUsed(msg)
 
 
 def _render_and_validate_advisory_yaml(
@@ -858,7 +857,8 @@ def _finish_from_merged_merge_request(
 
     Do not trust known *advisory_type* / *advisory_name* alone — sync main and
     require the file before reporting Success. A task reusing another run's MR
-    can queue it if needed, but cannot cancel auto-merge or delete its branch.
+    can queue it if needed, but cannot cancel auto-merge. Leave conflicts
+    open so recovery can verify the exact revision and preserve the MR.
     """
     mr_url = getattr(merge_request, "web_url", None) or str(getattr(merge_request, "iid", "?"))
     logger.info(
@@ -878,7 +878,7 @@ def _finish_from_merged_merge_request(
             timeout_seconds=_timeout_seconds_until(deadline),
             use_merge_train=True,
             train_attempt=train_attempt,
-            cleanup_on_conflict=owns_advisory_branch,
+            cleanup_on_conflict=False,
             retry_failed_pipeline=not owns_advisory_branch,
         )
     except (GitlabError, requests.RequestException, RuntimeError, TimeoutError) as merge_error:
@@ -917,7 +917,7 @@ def _finish_from_merged_merge_request(
                 "this task fails, so check the merge request before retrying"
             ) from cancel_error
         elif (
-            isinstance(merge_error, gitlab.MergeRequestConflict)
+            isinstance(merge_error, (gitlab.MergeRequestConflict, gitlab.MergeTrainDropped))
             and fresh.state == "opened"
             and fresh.sha == merge_request.sha
         ):
@@ -925,7 +925,9 @@ def _finish_from_merged_merge_request(
             if not owns_advisory_branch or train_attempt.may_merge_without_this_run:
                 message += f"; merge request {mr_url} may still merge after this task fails; "
                 message += "check its state before retrying"
-            raise _AdvisoryMergeConflict(message, fresh) from merge_error
+            raise advisory_recovery.AdvisoryMergeRejected(
+                message, fresh, merge_error
+            ) from merge_error
         elif not owns_advisory_branch or train_attempt.may_merge_without_this_run:
             raise RuntimeError(
                 f"{merge_error}; merge request {mr_url} may still merge after this "
@@ -967,181 +969,6 @@ def _finish_from_merged_merge_request(
             stderr_path=stderr_path,
         )
     return yaml_repo_path
-
-
-def _conflicting_advisory_path(
-    merge_request: Any, repo_root: Path, advisory_base: Path, *, request_timeout: float
-) -> Path | None:
-    """Find a single newly added advisory at a path already on main."""
-    diff = merge_request.changes(timeout=request_timeout, max_retries=0)
-    changes = diff.get("changes", [])
-    if (
-        diff.get("overflow")
-        or (diff.get("diff_refs") or {}).get("head_sha") != merge_request.sha
-        or len(changes) != 1
-    ):
-        return None
-    change = changes[0]
-    path = change.get("new_path") or ""
-    if not change.get("new_file") or not advisory_data.is_advisory_path(path):
-        return None
-    published_path = repo_root / path
-    if published_path.is_relative_to(advisory_base) and published_path.is_file():
-        return published_path
-    return None
-
-
-def _replace_conflicting_advisory(
-    *,
-    merge_request: Any,
-    gitlab_client: Gitlab,
-    credentials: gitlab.GitLabCredentials,
-    repo_root: Path,
-    advisory_base: Path,
-    source_branch: str,
-    work_dir: Path,
-    decoded: dict[str, Any],
-    errata_mount: Path,
-    krb5_template: Path,
-    deadline: float,
-    stderr_path: Path,
-) -> tuple[Any, str | None] | None:
-    """Replace a bot-owned add/add conflict with a fresh ID on the same MR."""
-    if (
-        not gitlab.merge_request_has_conflict(merge_request)
-        or merge_request.source_branch != source_branch
-        or merge_request.target_branch != gitlab.DEFAULT_BRANCH
-        or merge_request.source_project_id != merge_request.target_project_id
-        or merge_request.merge_when_pipeline_succeeds is not False
-        or not merge_request.sha
-    ):
-        return None
-    expected_sha = merge_request.sha
-    # Keep any other MR changes or human-authored branches outside recovery.
-    current_user = gitlab_client.http_get(
-        "/user", timeout=min(30, _timeout_seconds_until(deadline)), max_retries=0
-    )
-    if merge_request.author["id"] != current_user["id"]:
-        return None
-
-    git.sync_to_origin_main(repo_root, stderr_path=stderr_path)
-    published_path = _conflicting_advisory_path(
-        merge_request,
-        repo_root,
-        advisory_base,
-        request_timeout=min(30, _timeout_seconds_until(deadline)),
-    )
-    if published_path is None:
-        return None
-
-    old_repo_path = published_path.relative_to(repo_root).as_posix()
-    legacy_layout = published_path.name == "advisory.yaml"
-    number_path = published_path.parent if legacy_layout else published_path
-    year = number_path.parent.name
-    old_id = f"{year}:{number_path.stem}"
-    git.fetch(repo_root, "origin", source_branch, stderr_path=stderr_path)
-    if git.rev_parse(repo_root, "FETCH_HEAD", stderr_path=stderr_path) != expected_sha:
-        return None
-    candidate = yaml.safe_load(
-        git.show_file(repo_root, expected_sha, old_repo_path, stderr_path=stderr_path)
-    )
-    published = advisory_data.load_advisory_yaml(published_path)
-    if (
-        not isinstance(candidate, dict)
-        or advisory_data.get_advisory_metadata_name(candidate) != old_id
-        or advisory_data.get_advisory_metadata_name(published) != old_id
-        or candidate.get("spec", {}).get("content") == published.get("spec", {}).get("content")
-    ):
-        return None
-    if decoded.get("live_id") is not None:
-        raise ValueError(
-            f"requested advisory ID {old_id} is already in use at {old_repo_path}; "
-            "choose an unused ID or omit live_id to allocate one automatically"
-        )
-    if (
-        gitlab.get_merge_request_train_entry(
-            gitlab_client,
-            credentials.git_repo,
-            merge_request,
-            request_timeout=min(30, _timeout_seconds_until(deadline)),
-        )
-        is not None
-    ):
-        return None
-
-    new_number = _resolve_live_id_number(
-        decoded, errata_mount, stderr_path=stderr_path, krb5_template=krb5_template
-    )
-    number_segment = f"{new_number:04d}"
-    _ensure_advisory_number_unused(
-        repo_root,
-        year,
-        number_segment,
-        work_dir / "origin_ls_tree.txt",
-        stderr_path=stderr_path,
-    )
-    new_id = f"{year}:{number_segment}"
-    year_dir = number_path.parent
-    new_path = (
-        year_dir / number_segment / "advisory.yaml"
-        if legacy_layout
-        else year_dir / f"{number_segment}.yaml"
-    )
-    new_path.parent.mkdir(parents=True, exist_ok=True)
-    candidate["metadata"]["name"] = new_id
-    new_path.write_text(advisory_data.json_dict_to_yaml_text(candidate), encoding="utf-8")
-    _validate_advisory_yaml(repo_root, new_path, stderr_path=stderr_path)
-    new_repo_path = new_path.relative_to(repo_root).as_posix()
-    git.index_add_commit(
-        repo_root,
-        [new_repo_path],
-        f"[Konflux Release] replace duplicate advisory {old_id}",
-        stderr_path=stderr_path,
-    )
-    new_sha = git.rev_parse(repo_root, "HEAD", stderr_path=stderr_path)
-
-    current = merge_request.manager.get(
-        merge_request.get_id(),
-        timeout=min(30, _timeout_seconds_until(deadline)),
-        max_retries=0,
-    )
-    if gitlab.merge_request_is_merged(current):
-        return current, None
-    if (
-        current.state != "opened"
-        or current.sha != expected_sha
-        or not gitlab.merge_request_has_conflict(current)
-        or current.merge_when_pipeline_succeeds is not False
-        or gitlab.get_merge_request_train_entry(
-            gitlab_client,
-            credentials.git_repo,
-            current,
-            request_timeout=min(30, _timeout_seconds_until(deadline)),
-        )
-        is not None
-    ):
-        return None
-    # Rebuild from main so the published file stays intact. The lease prevents
-    # overwriting a concurrent recovery or any other update to this branch.
-    git.push_branch_with_lease(
-        repo_root, source_branch, expected_sha=expected_sha, stderr_path=stderr_path
-    )
-    logger.info(
-        "replaced duplicate advisory %s with %s in %s", old_id, new_id, current.web_url
-    )
-    # GitLab updates the MR and its diff asynchronously after a branch push.
-    # Wait for the new revision before going through approval and the merge train.
-    while True:
-        current = merge_request.manager.get(
-            merge_request.get_id(),
-            timeout=min(30, _timeout_seconds_until(deadline)),
-            max_retries=0,
-        )
-        if current.sha == new_sha and (current.diff_refs or {}).get("head_sha") == new_sha:
-            return current, new_repo_path
-        if current.state != "opened" or current.sha not in (expected_sha, new_sha):
-            raise RuntimeError(f"merge request {current.web_url} changed during recovery")
-        time.sleep(min(2, _timeout_seconds_until(deadline)))
 
 
 def _try_finish_via_existing_merge_request(
@@ -1638,23 +1465,29 @@ def run_create_advisory(
             )
             claim_holder["branch"] = None
             return
-        # Reserve only after idempotency check — avoids consuming Errata ids on no-ops.
-        live_num = _resolve_live_id_number(
-            decoded,
-            errata_mount,
-            stderr_path=stderr_path,
-            krb5_template=krb5_template,
-        )
-        # Keep the full Errata live ID and pad short IDs to four digits.
-        advisory_number_segment = f"{live_num:04d}"
-        origin_ls_tree_listing = work_dir / "origin_ls_tree.txt"
-        _ensure_advisory_number_unused(
-            repo_root,
-            year,
-            advisory_number_segment,
-            origin_ls_tree_listing,
-            stderr_path=stderr_path,
-        )
+        # Reserve only after idempotency, and retry one automatic reservation
+        # if main already contains the ID before any MR was created.
+        for attempt in range(2):
+            live_num = _resolve_live_id_number(
+                decoded, errata_mount, stderr_path=stderr_path, krb5_template=krb5_template
+            )
+            advisory_number_segment = f"{live_num:04d}"
+            try:
+                _ensure_advisory_number_unused(
+                    repo_root,
+                    year,
+                    advisory_number_segment,
+                    work_dir / "origin_ls_tree.txt",
+                    stderr_path=stderr_path,
+                )
+            except _AdvisoryIDAlreadyUsed as exc:
+                if decoded.get("live_id") is not None:
+                    raise ValueError(f"{exc}; choose an unused ID or omit live_id") from exc
+                if attempt:
+                    raise
+                logger.warning("%s; reserving a replacement ID", exc)
+            else:
+                break
         portal_advisory_id = f"{year}:{advisory_number_segment}"
         logger.info("reserved advisory number %s", portal_advisory_id)
 
@@ -1681,19 +1514,29 @@ def run_create_advisory(
         )
         claim_holder["branch"] = None
         logger.info("create advisory workflow completed successfully")
-    except _AdvisoryMergeConflict as conflict:
-        replacement = _replace_conflicting_advisory(
-            merge_request=conflict.merge_request,
+    except advisory_recovery.AdvisoryMergeRejected as rejection:
+        replacement = advisory_recovery.recover(
+            rejection=rejection,
             gitlab_client=gitlab_client,
-            credentials=credentials,
+            repository=credentials.git_repo,
             repo_root=repo_root,
             advisory_base=advisory_base,
             source_branch=source_branch,
-            work_dir=work_dir,
-            decoded=decoded,
-            errata_mount=errata_mount,
-            krb5_template=krb5_template,
-            deadline=merge_deadline,
+            custom_live_id=decoded.get("live_id") is not None,
+            reserve_live_id=lambda: _resolve_live_id_number(
+                decoded, errata_mount, stderr_path=stderr_path, krb5_template=krb5_template
+            ),
+            check_unused=lambda year, number: _ensure_advisory_number_unused(
+                repo_root,
+                year,
+                number,
+                work_dir / "origin_ls_tree.txt",
+                stderr_path=stderr_path,
+            ),
+            validate_yaml=lambda path: _validate_advisory_yaml(
+                repo_root, path, stderr_path=stderr_path
+            ),
+            remaining_time=lambda: _timeout_seconds_until(merge_deadline),
             stderr_path=stderr_path,
         )
         if replacement is None:

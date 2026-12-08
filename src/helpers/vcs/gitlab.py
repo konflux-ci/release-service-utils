@@ -169,6 +169,15 @@ class MergeRequestConflict(RuntimeError):
     """Signal an explicit GitLab merge conflict."""
 
 
+class MergeTrainDropped(RuntimeError):
+    """Signal that a merge train dropped an MR, including its observed pipeline."""
+
+    def __init__(self, message: str, pipeline_id: str | None) -> None:
+        """Record the last pipeline observed on this train attempt."""
+        super().__init__(message)
+        self.pipeline_id = pipeline_id
+
+
 def read_credentials_from_mount(secret_mount: Path) -> GitLabCredentials:
     """Load credentials from *secret_mount*, where each field is a separate file.
 
@@ -824,6 +833,7 @@ def push_merge_request_to_main(
     train_seen = False
     train_queued_at: float | None = None
     last_train_pipeline: str | None = None
+    last_train_pipeline_id: str | None = None
     restarted_pipeline_id: str | None = None
     previous_failed_pipeline_id: str | None = None
     train_requeues = 0
@@ -993,6 +1003,7 @@ def push_merge_request_to_main(
                                 train_requeues += 1
                                 merge_queued = False
                                 train_seen = False
+                                last_train_pipeline_id = None
                                 logger.warning(
                                     "requeueing merge request %s after its train entry "
                                     "disappeared (attempt %s/2)",
@@ -1013,8 +1024,9 @@ def push_merge_request_to_main(
                                 if last_train_pipeline
                                 else ""
                             )
-                            raise RuntimeError(
-                                f"merge request {url} is no longer on the merge train{detail}"
+                            raise MergeTrainDropped(
+                                f"merge request {url} is no longer on the merge train{detail}",
+                                last_train_pipeline_id,
                             )
                         logger.info(
                             "waiting for merge request %s to enter the merge train", url
@@ -1023,6 +1035,8 @@ def push_merge_request_to_main(
                         train_seen = True
                         pipeline = train_entry.get("pipeline")
                         if isinstance(pipeline, dict):
+                            if pipeline.get("id") is not None:
+                                last_train_pipeline_id = str(pipeline["id"])
                             last_train_pipeline = (
                                 pipeline.get("web_url") or last_train_pipeline
                             )

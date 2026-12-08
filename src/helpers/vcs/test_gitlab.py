@@ -1180,10 +1180,12 @@ def test_push_merge_request_to_main_detects_dropped_train(
     monkeypatch.setattr(gitlab.time, "sleep", lambda _seconds: None)
     client = _mock_gitlab_client()
     client.http_get.side_effect = [
-        {"status": "fresh", "pipeline": {"web_url": "https://example.com/p/17"}},
+        {"status": "fresh", "pipeline": {"id": 17, "web_url": "https://example.com/p/17"}},
         GitlabError("dropped", response_code=404),
     ] * 3
-    with pytest.raises(RuntimeError, match="no longer on the merge train.*p/17"):
+    with pytest.raises(
+        gitlab.MergeTrainDropped, match="no longer on the merge train.*p/17"
+    ) as exc:
         gitlab.push_merge_request_to_main(
             client,
             "g/r",
@@ -1195,6 +1197,7 @@ def test_push_merge_request_to_main_detects_dropped_train(
         )
     assert client.http_post.call_count == 3
     assert client.http_get.call_count == 6
+    assert exc.value.pipeline_id == "17"
 
 
 def test_push_merge_request_waits_for_scheduled_train(
