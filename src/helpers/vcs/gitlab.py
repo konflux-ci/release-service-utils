@@ -165,6 +165,10 @@ class MergeTrainAttempt:
     may_merge_without_this_run: bool = False
 
 
+class MergeRequestConflict(RuntimeError):
+    """Signal an explicit GitLab merge conflict."""
+
+
 def read_credentials_from_mount(secret_mount: Path) -> GitLabCredentials:
     """Load credentials from *secret_mount*, where each field is a separate file.
 
@@ -861,7 +865,7 @@ def push_merge_request_to_main(
                         merge_request,
                         source_branch,
                     )
-                raise RuntimeError(f"merge request {url} has a merge conflict")
+                raise MergeRequestConflict(f"merge request {url} has a merge conflict")
             if merge_request_pipeline_failed(merge_request):
                 if retry_failed_pipeline and restarted_pipeline_id is None:
                     request_timeout = _gitlab_request_timeout_seconds(deadline)

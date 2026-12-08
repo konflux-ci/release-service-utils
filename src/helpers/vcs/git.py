@@ -610,12 +610,26 @@ def push_new_branch(
     Fails when *remote* already has ``refs/heads/<branch>``, including when it
     points at the same commit as the local checkout.
     """
+    push_branch_with_lease(
+        repo_dir, branch, expected_sha="", remote=remote, stderr_path=stderr_path
+    )
+
+
+def push_branch_with_lease(
+    repo_dir: Path,
+    branch: str,
+    *,
+    expected_sha: str,
+    remote: str = "origin",
+    stderr_path: Path | None = None,
+) -> None:
+    """Push HEAD to a branch only if its remote tip is the expected SHA."""
     ref_name = f"refs/heads/{branch}"
     _run_git_cmd(
         [
             "git",
             "push",
-            f"--force-with-lease={ref_name}:",
+            f"--force-with-lease={ref_name}:{expected_sha}",
             remote,
             f"HEAD:refs/heads/{branch}",
         ],

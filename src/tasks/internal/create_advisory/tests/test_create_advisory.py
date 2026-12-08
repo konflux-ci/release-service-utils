@@ -1989,6 +1989,206 @@ def test_finish_reused_mr_does_not_cancel_train_even_if_it_queued(
     cancel.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("case", "legacy"),
+    [
+        ("recover", True),
+        ("recover", False),
+        ("custom_id", True),
+        ("unrelated_conflict", True),
+        ("pending_auto_merge", True),
+        ("on_train", True),
+        ("concurrent_push", True),
+    ],
+)
+def test_retry_recovers_only_a_confirmed_duplicate_advisory_id(
+    tmp_path: Path, creds: gitlab.GitLabCredentials, case: str, legacy: bool
+) -> None:
+    """Recover an add/add conflict through the task using a real Git remote."""
+    task = create_advisory.create_advisory
+    origin = tmp_path / "origin.git"
+    repo = tmp_path / "repo"
+    tenant_dir = Path("data/advisories/t" if legacy else "data/t")
+    old_path = tenant_dir / ("2026/0123/advisory.yaml" if legacy else "2026/0123.yaml")
+    new_path = tenant_dir / ("2026/0124/advisory.yaml" if legacy else "2026/0124.yaml")
+    image = {"purl": "pkg:oci/candidate@sha256%3A123", "tags": ["candidate"]}
+    requested_content = {"images": [image]}
+    decoded: dict[str, Any] = {"content": requested_content}
+    if case == "custom_id":
+        decoded["live_id"] = 123
+    content_file = tmp_path / "content.json"
+    content_file.write_text(json.dumps([image], separators=(",", ":")), encoding="utf-8")
+    branch = task._advisory_source_branch("t", content_file)
+
+    def run_git(*args: str, cwd: Path = tmp_path) -> str:
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    def write_advisory(content: dict[str, Any]) -> dict[str, Any]:
+        document = {
+            "metadata": {"name": "2026:0123", "ship_date": "2026-12-07T22:49:00Z"},
+            "spec": {"type": "RHSA", "content": content},
+        }
+        (repo / old_path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / old_path).write_text(yaml.safe_dump(document), encoding="utf-8")
+        return document
+
+    run_git("init", "--bare", "-b", "main", str(origin))
+    run_git("clone", str(origin), str(repo))
+    run_git("config", "user.name", "Advisory Bot", cwd=repo)
+    run_git("config", "user.email", "advisory-bot@example.com", cwd=repo)
+    (repo / "schema").mkdir()
+    (repo / "schema/advisory.json").write_text(json.dumps(_minimal_schema()), encoding="utf-8")
+    run_git("add", "schema", cwd=repo)
+    run_git("commit", "-m", "Add schema", cwd=repo)
+    run_git("checkout", "-b", branch, cwd=repo)
+    candidate = write_advisory(requested_content)
+    run_git("add", str(old_path), cwd=repo)
+    run_git("commit", "-m", "Add candidate advisory", cwd=repo)
+    run_git("push", "origin", branch, cwd=repo)
+    old_sha = run_git("rev-parse", "HEAD", cwd=repo)
+    run_git("checkout", "main", cwd=repo)
+    published = write_advisory({"images": [{"purl": "pkg:oci/winner@sha256%3A456"}]})
+    run_git("add", str(old_path), cwd=repo)
+    run_git("commit", "-m", "Publish winning advisory", cwd=repo)
+    run_git("push", "origin", "main", cwd=repo)
+    winning_sha = run_git("rev-parse", "HEAD", cwd=repo)
+
+    if case == "unrelated_conflict":
+        changed_path = "schema/advisory.json"
+    else:
+        changed_path = str(old_path)
+    manager = mock.Mock()
+    merged = False
+
+    def current_mr(*_args: Any, **_kwargs: Any) -> Any:
+        sha = run_git("--git-dir", str(origin), "rev-parse", branch)
+        diff_refs = {"head_sha": sha}
+        mr = mock.Mock(
+            manager=manager,
+            web_url="https://gitlab.example.com/g/r/-/merge_requests/1",
+            state="merged" if merged else "opened",
+            sha=sha,
+            source_branch=branch,
+            target_branch="main",
+            source_project_id=1,
+            target_project_id=1,
+            merge_when_pipeline_succeeds=case == "pending_auto_merge",
+            author={"id": 42},
+            detailed_merge_status="conflict" if sha == old_sha else "mergeable",
+            diff_refs=diff_refs,
+        )
+        mr.changes.return_value = {
+            "diff_refs": diff_refs,
+            "changes": [{"new_file": True, "new_path": changed_path}],
+        }
+        return mr
+
+    manager.get.side_effect = current_mr
+
+    def merge_advisory(
+        _client: Any, _repository: str, mr: Any, *_args: Any, **_kw: Any
+    ) -> None:
+        nonlocal merged
+        if mr.sha == old_sha:
+            raise gitlab.MergeRequestConflict("merge request has a merge conflict")
+        run_git("push", "origin", f"{mr.sha}:main", cwd=repo)
+        mr.state = "merged"
+        merged = True
+
+    result_paths = {
+        name: tmp_path / name
+        for name in (
+            "result",
+            "advisory_url",
+            "advisory_internal_url",
+            "internal_pr_name",
+            "internal_task_run_name",
+        )
+    }
+    client = mock.Mock()
+    client.http_get.return_value = {"id": 42}
+    push_with_lease = task.git.push_branch_with_lease
+
+    def concurrent_push(*args: Any, **kwargs: Any) -> None:
+        run_git("--git-dir", str(origin), "update-ref", f"refs/heads/{branch}", winning_sha)
+        push_with_lease(*args, **kwargs)
+
+    with (
+        mock.patch.object(task.gitlab, "configure_git_oauth2_auth"),
+        mock.patch.object(task.gitlab, "export_env_for_image_helpers"),
+        mock.patch.object(task.gitlab, "client_from_credentials", return_value=client),
+        mock.patch.object(
+            task.gitlab, "find_open_merge_request_by_source_branch", side_effect=current_mr
+        ),
+        mock.patch.object(
+            task.gitlab, "push_merge_request_to_main", side_effect=merge_advisory
+        ),
+        mock.patch.object(
+            task.gitlab,
+            "get_merge_request_train_entry",
+            return_value={"status": "fresh"} if case == "on_train" else None,
+        ),
+        mock.patch.object(
+            task, "_clone_advisory_repo", return_value=(repo, repo / tenant_dir)
+        ),
+        mock.patch.object(task, "_approve_advisory_merge_request"),
+        mock.patch.object(task, "_resolve_live_id_number", return_value=124) as reserve,
+        mock.patch.object(
+            task.git,
+            "push_branch_with_lease",
+            side_effect=concurrent_push if case == "concurrent_push" else push_with_lease,
+        ),
+        ExitStack() as stack,
+    ):
+        if case == "concurrent_push":
+            stack.enter_context(pytest.raises(subprocess.CalledProcessError))
+        elif case == "custom_id":
+            stack.enter_context(
+                pytest.raises(ValueError, match="requested advisory ID 2026:0123")
+            )
+        elif case != "recover":
+            stack.enter_context(pytest.raises(RuntimeError, match="has a merge conflict"))
+        task.run_create_advisory(
+            advisory_secret=tmp_path / "gitlab",
+            errata_mount=tmp_path / "errata",
+            stderr_path=tmp_path / "errors.log",
+            result_paths=result_paths,
+            params={
+                "origin": "t",
+                "component_group": "g",
+                "content_type": "image",
+                "config_map_name": "cm",
+                "internal_request_pr_name": "pr",
+                "task_run_name": "tr",
+            },
+            decoded=decoded,
+        )
+
+    assert yaml.safe_load(run_git("show", f"origin/main:{old_path}", cwd=repo)) == published
+    new_tip = run_git("--git-dir", str(origin), "rev-parse", branch)
+    if case == "recover":
+        reserve.assert_called_once()
+        assert new_tip != old_sha
+        candidate["metadata"]["name"] = "2026:0124"
+        assert (
+            yaml.safe_load(run_git("show", f"origin/main:{new_path}", cwd=repo)) == candidate
+        )
+        assert result_paths["result"].read_text(encoding="utf-8") == "Success"
+        assert (
+            result_paths["advisory_internal_url"]
+            .read_text(encoding="utf-8")
+            .endswith(str(new_path))
+        )
+    else:
+        assert not merged
+        if case == "concurrent_push":
+            reserve.assert_called_once()
+            assert new_tip == winning_sha
+        else:
+            reserve.assert_not_called()
+            assert new_tip == old_sha
+
+
 def test_finish_from_merged_fails_when_yaml_missing_on_main(
     tmp_path: Path, creds: gitlab.GitLabCredentials
 ) -> None:

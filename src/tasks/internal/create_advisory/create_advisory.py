@@ -67,6 +67,14 @@ _GITLAB_API_SCOPE_HINT = (
 )
 
 
+class _AdvisoryMergeConflict(RuntimeError):
+    """Keep the refreshed MR revision available for advisory recovery."""
+
+    def __init__(self, message: str, merge_request: Any) -> None:
+        super().__init__(message)
+        self.merge_request = merge_request
+
+
 def _timeout_seconds_until(deadline: float) -> float:
     """Return seconds left until *deadline*.
 
@@ -470,23 +478,26 @@ def _render_and_validate_advisory_yaml(
         encoding="utf-8",
     )
 
-    # Validate against schema/advisory.json (same as check-jsonschema --schemafile).
+    _validate_advisory_yaml(repo_root, new_advisory_yaml_path, stderr_path=stderr_path)
+    yaml_repo_path = new_advisory_yaml_path.relative_to(repo_root).as_posix()
+    logger.info("validated advisory yaml at %s", yaml_repo_path)
+    return yaml_repo_path
+
+
+def _validate_advisory_yaml(repo_root: Path, path: Path, *, stderr_path: Path) -> None:
+    """Validate the advisory against the schema from the repository."""
     schema = json.loads((repo_root / "schema" / "advisory.json").read_text(encoding="utf-8"))
-    instance_doc = yaml.safe_load(new_advisory_yaml_path.read_text(encoding="utf-8"))
+    instance_doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     validator_cls = validator_for(schema)
     validator_cls.check_schema(schema)
     validator = validator_cls(schema)
     try:
         validator.validate(instance_doc)
     except ValidationError as err:
-        message = f"{new_advisory_yaml_path.name}::{err.json_path}: {err.message}\n"
+        message = f"{path.name}::{err.json_path}: {err.message}\n"
         with open(stderr_path, "a", encoding="utf-8", errors="replace") as fh:
             fh.write(message)
-        raise ValueError(f"schema validation failed for {new_advisory_yaml_path}") from err
-
-    yaml_repo_path = new_advisory_yaml_path.relative_to(repo_root).as_posix()
-    logger.info("validated advisory yaml at %s", yaml_repo_path)
-    return yaml_repo_path
+        raise ValueError(f"schema validation failed for {path}") from err
 
 
 def _advisory_source_branch(origin: str, content_file: Path) -> str:
@@ -905,6 +916,16 @@ def _finish_from_merged_merge_request(
                 f"could not cancel auto-merge for {mr_url}; it may merge after "
                 "this task fails, so check the merge request before retrying"
             ) from cancel_error
+        elif (
+            isinstance(merge_error, gitlab.MergeRequestConflict)
+            and fresh.state == "opened"
+            and fresh.sha == merge_request.sha
+        ):
+            message = str(merge_error)
+            if not owns_advisory_branch or train_attempt.may_merge_without_this_run:
+                message += f"; merge request {mr_url} may still merge after this task fails; "
+                message += "check its state before retrying"
+            raise _AdvisoryMergeConflict(message, fresh) from merge_error
         elif not owns_advisory_branch or train_attempt.may_merge_without_this_run:
             raise RuntimeError(
                 f"{merge_error}; merge request {mr_url} may still merge after this "
@@ -946,6 +967,181 @@ def _finish_from_merged_merge_request(
             stderr_path=stderr_path,
         )
     return yaml_repo_path
+
+
+def _conflicting_advisory_path(
+    merge_request: Any, repo_root: Path, advisory_base: Path, *, request_timeout: float
+) -> Path | None:
+    """Find a single newly added advisory at a path already on main."""
+    diff = merge_request.changes(timeout=request_timeout, max_retries=0)
+    changes = diff.get("changes", [])
+    if (
+        diff.get("overflow")
+        or (diff.get("diff_refs") or {}).get("head_sha") != merge_request.sha
+        or len(changes) != 1
+    ):
+        return None
+    change = changes[0]
+    path = change.get("new_path") or ""
+    if not change.get("new_file") or not advisory_data.is_advisory_path(path):
+        return None
+    published_path = repo_root / path
+    if published_path.is_relative_to(advisory_base) and published_path.is_file():
+        return published_path
+    return None
+
+
+def _replace_conflicting_advisory(
+    *,
+    merge_request: Any,
+    gitlab_client: Gitlab,
+    credentials: gitlab.GitLabCredentials,
+    repo_root: Path,
+    advisory_base: Path,
+    source_branch: str,
+    work_dir: Path,
+    decoded: dict[str, Any],
+    errata_mount: Path,
+    krb5_template: Path,
+    deadline: float,
+    stderr_path: Path,
+) -> tuple[Any, str | None] | None:
+    """Replace a bot-owned add/add conflict with a fresh ID on the same MR."""
+    if (
+        not gitlab.merge_request_has_conflict(merge_request)
+        or merge_request.source_branch != source_branch
+        or merge_request.target_branch != gitlab.DEFAULT_BRANCH
+        or merge_request.source_project_id != merge_request.target_project_id
+        or merge_request.merge_when_pipeline_succeeds is not False
+        or not merge_request.sha
+    ):
+        return None
+    expected_sha = merge_request.sha
+    # Keep any other MR changes or human-authored branches outside recovery.
+    current_user = gitlab_client.http_get(
+        "/user", timeout=min(30, _timeout_seconds_until(deadline)), max_retries=0
+    )
+    if merge_request.author["id"] != current_user["id"]:
+        return None
+
+    git.sync_to_origin_main(repo_root, stderr_path=stderr_path)
+    published_path = _conflicting_advisory_path(
+        merge_request,
+        repo_root,
+        advisory_base,
+        request_timeout=min(30, _timeout_seconds_until(deadline)),
+    )
+    if published_path is None:
+        return None
+
+    old_repo_path = published_path.relative_to(repo_root).as_posix()
+    legacy_layout = published_path.name == "advisory.yaml"
+    number_path = published_path.parent if legacy_layout else published_path
+    year = number_path.parent.name
+    old_id = f"{year}:{number_path.stem}"
+    git.fetch(repo_root, "origin", source_branch, stderr_path=stderr_path)
+    if git.rev_parse(repo_root, "FETCH_HEAD", stderr_path=stderr_path) != expected_sha:
+        return None
+    candidate = yaml.safe_load(
+        git.show_file(repo_root, expected_sha, old_repo_path, stderr_path=stderr_path)
+    )
+    published = advisory_data.load_advisory_yaml(published_path)
+    if (
+        not isinstance(candidate, dict)
+        or advisory_data.get_advisory_metadata_name(candidate) != old_id
+        or advisory_data.get_advisory_metadata_name(published) != old_id
+        or candidate.get("spec", {}).get("content") == published.get("spec", {}).get("content")
+    ):
+        return None
+    if decoded.get("live_id") is not None:
+        raise ValueError(
+            f"requested advisory ID {old_id} is already in use at {old_repo_path}; "
+            "choose an unused ID or omit live_id to allocate one automatically"
+        )
+    if (
+        gitlab.get_merge_request_train_entry(
+            gitlab_client,
+            credentials.git_repo,
+            merge_request,
+            request_timeout=min(30, _timeout_seconds_until(deadline)),
+        )
+        is not None
+    ):
+        return None
+
+    new_number = _resolve_live_id_number(
+        decoded, errata_mount, stderr_path=stderr_path, krb5_template=krb5_template
+    )
+    number_segment = f"{new_number:04d}"
+    _ensure_advisory_number_unused(
+        repo_root,
+        year,
+        number_segment,
+        work_dir / "origin_ls_tree.txt",
+        stderr_path=stderr_path,
+    )
+    new_id = f"{year}:{number_segment}"
+    year_dir = number_path.parent
+    new_path = (
+        year_dir / number_segment / "advisory.yaml"
+        if legacy_layout
+        else year_dir / f"{number_segment}.yaml"
+    )
+    new_path.parent.mkdir(parents=True, exist_ok=True)
+    candidate["metadata"]["name"] = new_id
+    new_path.write_text(advisory_data.json_dict_to_yaml_text(candidate), encoding="utf-8")
+    _validate_advisory_yaml(repo_root, new_path, stderr_path=stderr_path)
+    new_repo_path = new_path.relative_to(repo_root).as_posix()
+    git.index_add_commit(
+        repo_root,
+        [new_repo_path],
+        f"[Konflux Release] replace duplicate advisory {old_id}",
+        stderr_path=stderr_path,
+    )
+    new_sha = git.rev_parse(repo_root, "HEAD", stderr_path=stderr_path)
+
+    current = merge_request.manager.get(
+        merge_request.get_id(),
+        timeout=min(30, _timeout_seconds_until(deadline)),
+        max_retries=0,
+    )
+    if gitlab.merge_request_is_merged(current):
+        return current, None
+    if (
+        current.state != "opened"
+        or current.sha != expected_sha
+        or not gitlab.merge_request_has_conflict(current)
+        or current.merge_when_pipeline_succeeds is not False
+        or gitlab.get_merge_request_train_entry(
+            gitlab_client,
+            credentials.git_repo,
+            current,
+            request_timeout=min(30, _timeout_seconds_until(deadline)),
+        )
+        is not None
+    ):
+        return None
+    # Rebuild from main so the published file stays intact. The lease prevents
+    # overwriting a concurrent recovery or any other update to this branch.
+    git.push_branch_with_lease(
+        repo_root, source_branch, expected_sha=expected_sha, stderr_path=stderr_path
+    )
+    logger.info(
+        "replaced duplicate advisory %s with %s in %s", old_id, new_id, current.web_url
+    )
+    # GitLab updates the MR and its diff asynchronously after a branch push.
+    # Wait for the new revision before going through approval and the merge train.
+    while True:
+        current = merge_request.manager.get(
+            merge_request.get_id(),
+            timeout=min(30, _timeout_seconds_until(deadline)),
+            max_retries=0,
+        )
+        if current.sha == new_sha and (current.diff_refs or {}).get("head_sha") == new_sha:
+            return current, new_repo_path
+        if current.state != "opened" or current.sha not in (expected_sha, new_sha):
+            raise RuntimeError(f"merge request {current.web_url} changed during recovery")
+        time.sleep(min(2, _timeout_seconds_until(deadline)))
 
 
 def _try_finish_via_existing_merge_request(
@@ -1485,6 +1681,37 @@ def run_create_advisory(
         )
         claim_holder["branch"] = None
         logger.info("create advisory workflow completed successfully")
+    except _AdvisoryMergeConflict as conflict:
+        replacement = _replace_conflicting_advisory(
+            merge_request=conflict.merge_request,
+            gitlab_client=gitlab_client,
+            credentials=credentials,
+            repo_root=repo_root,
+            advisory_base=advisory_base,
+            source_branch=source_branch,
+            work_dir=work_dir,
+            decoded=decoded,
+            errata_mount=errata_mount,
+            krb5_template=krb5_template,
+            deadline=merge_deadline,
+            stderr_path=stderr_path,
+        )
+        if replacement is None:
+            raise
+        merge_request, yaml_repo_path = replacement
+        _finish_from_merged_merge_request(
+            gitlab_client=gitlab_client,
+            credentials=credentials,
+            repo_root=repo_root,
+            merge_request=merge_request,
+            source_branch=source_branch,
+            url_prefix=url_prefix,
+            stderr_path=stderr_path,
+            result_paths=result_paths,
+            deadline=merge_deadline,
+            yaml_repo_path=yaml_repo_path,
+            owns_advisory_branch=False,
+        )
     finally:
         if gitlab_client is not None and claim_holder.get("branch"):
             _release_claimed_work(
