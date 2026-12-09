@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -39,21 +40,30 @@ def _make_result_paths(tmp_path: Path) -> dict[str, Path]:
     return {key: tmp_path / key for key in collect_signing_params.RESULT_KEYS}
 
 
-def _set_result_env_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _set_result_env_vars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    include_conforma_pub_key: bool = True,
+) -> None:
     """Set environment variables for all result paths."""
-    env_var_names = [
-        "RESULT_ENABLE_KEYLESS_SIGNING",
-        "RESULT_DEFAULT_OIDC_ISSUER",
-        "RESULT_REKOR_EXTERNAL_URL",
-        "RESULT_REKOR_URL",
-        "RESULT_FULCIO_EXTERNAL_URL",
-        "RESULT_FULCIO_URL",
-        "RESULT_TUF_EXTERNAL_URL",
-        "RESULT_TUF_URL",
-        "RESULT_BUILD_IDENTITY_REGEXP",
-        "RESULT_TEKTON_CHAINS_IDENTITY",
-    ]
-    for key, env_var in zip(collect_signing_params.RESULT_KEYS, env_var_names):
+    env_var_map = {
+        "enableKeylessSigning": "RESULT_ENABLE_KEYLESS_SIGNING",
+        "defaultOIDCIssuer": "RESULT_DEFAULT_OIDC_ISSUER",
+        "rekorExternalUrl": "RESULT_REKOR_EXTERNAL_URL",
+        "rekorUrl": "RESULT_REKOR_URL",
+        "fulcioExternalUrl": "RESULT_FULCIO_EXTERNAL_URL",
+        "fulcioUrl": "RESULT_FULCIO_URL",
+        "tufExternalUrl": "RESULT_TUF_EXTERNAL_URL",
+        "tufUrl": "RESULT_TUF_URL",
+        "buildIdentityRegexp": "RESULT_BUILD_IDENTITY_REGEXP",
+        "tektonChainsIdentity": "RESULT_TEKTON_CHAINS_IDENTITY",
+        "conformaPubKey": "RESULT_CONFORMA_PUB_KEY",
+    }
+    for key, env_var in env_var_map.items():
+        if key == "conformaPubKey" and not include_conforma_pub_key:
+            monkeypatch.delenv(env_var, raising=False)
+            continue
         monkeypatch.setenv(env_var, str(tmp_path / key))
 
 
@@ -527,3 +537,182 @@ def test_main_missing_env_vars_fails_fast() -> None:
         collect_signing_params.main([])
 
     assert exc_info.value.code == 1
+
+
+# --- EnterpriseContractPolicy publicKey extraction tests ---
+
+
+def test_extract_public_key_from_spec_json() -> None:
+    """Extract publicKey from an EnterpriseContractPolicy spec JSON."""
+    policy = json.dumps({"publicKey": "k8s://rhtap-releng-tenant/ibm-public-key"})
+    key = collect_signing_params.extract_public_key_from_policy(
+        policy, default_public_key="k8s://openshift-pipelines/public-key"
+    )
+    assert key == "k8s://rhtap-releng-tenant/ibm-public-key"
+
+
+def test_extract_public_key_from_full_cr_json() -> None:
+    """Extract publicKey from a full EnterpriseContractPolicy resource JSON."""
+    policy = json.dumps({"spec": {"publicKey": "k8s://rhtap-releng-tenant/ibm-public-key"}})
+    key = collect_signing_params.extract_public_key_from_policy(
+        policy, default_public_key="k8s://openshift-pipelines/public-key"
+    )
+    assert key == "k8s://rhtap-releng-tenant/ibm-public-key"
+
+
+@pytest.mark.parametrize(
+    "policy_json",
+    [
+        None,
+        "",
+        "   ",
+        json.dumps({}),
+        json.dumps({"sources": []}),
+        json.dumps({"publicKey": ""}),
+        json.dumps({"publicKey": "   "}),
+        json.dumps({"spec": {}}),
+    ],
+)
+def test_extract_public_key_falls_back_to_default(policy_json: str | None) -> None:
+    """Fall back to default_public_key when ECP is absent or omits publicKey."""
+    default = "k8s://openshift-pipelines/public-key"
+    assert (
+        collect_signing_params.extract_public_key_from_policy(policy_json, default) == default
+    )
+
+
+@pytest.mark.parametrize(
+    ("policy_json", "match"),
+    [
+        ("{not-json", "not valid JSON"),
+        (json.dumps(["not-a-dict"]), "must be a JSON object"),
+        (json.dumps({"spec": "not-a-dict"}), "'spec' must be a JSON object"),
+        (json.dumps({"publicKey": 123}), "'publicKey' must be a string"),
+    ],
+)
+def test_extract_public_key_invalid_policy_raises(policy_json: str, match: str) -> None:
+    """Raise ValueError on malformed EnterpriseContractPolicy JSON."""
+    with pytest.raises(ValueError, match=match):
+        collect_signing_params.extract_public_key_from_policy(policy_json)
+
+
+def test_collect_signing_params_extracts_ecp_public_key_when_configmap_missing(
+    tmp_path: Path,
+) -> None:
+    """Extract ECP publicKey even when cluster-config ConfigMap is not found."""
+    from unittest.mock import patch
+
+    result_paths = _make_result_paths(tmp_path)
+    policy = json.dumps({"publicKey": "k8s://rhtap-releng-tenant/ibm-public-key"})
+    with patch(
+        f"{TASK}.collect_signing_params.kubectl.get_configmap",
+        side_effect=kubectl.ConfigMapNotFoundError("ConfigMap not found"),
+    ):
+        params = collect_signing_params.collect_signing_params(
+            config_map_name="cluster-config",
+            config_map_namespace="konflux-info",
+            result_paths=result_paths,
+            enterprise_contract_policy=policy,
+            default_public_key="k8s://openshift-pipelines/public-key",
+        )
+
+    assert params["enableKeylessSigning"] == "false"
+    assert params["conformaPubKey"] == "k8s://rhtap-releng-tenant/ibm-public-key"
+    assert (tmp_path / "conformaPubKey").read_text() == params["conformaPubKey"]
+
+
+def test_collect_signing_params_invalid_ecp_fails_before_writing_results(
+    tmp_path: Path,
+) -> None:
+    """Malformed ECP JSON fails fast without writing partial result files."""
+    from unittest.mock import patch
+
+    result_paths = _make_result_paths(tmp_path)
+    with patch(
+        f"{TASK}.collect_signing_params.kubectl.get_configmap",
+        return_value=_mock_configmap(_full_signing_params()),
+    ) as mock_cm:
+        with pytest.raises(ValueError, match="not valid JSON"):
+            collect_signing_params.collect_signing_params(
+                config_map_name="cluster-config",
+                config_map_namespace="konflux-info",
+                result_paths=result_paths,
+                enterprise_contract_policy="{bad",
+            )
+
+    mock_cm.assert_not_called()
+    assert not (tmp_path / "enableKeylessSigning").exists()
+
+
+def test_main_writes_conforma_pub_key_from_ecp_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Write the policy's publicKey to the RESULT_CONFORMA_PUB_KEY path."""
+    from unittest.mock import patch
+
+    _set_result_env_vars(tmp_path, monkeypatch)
+    policy_key = "k8s://rhtap-releng-tenant/ibm-public-key"
+    monkeypatch.setenv(
+        "ENTERPRISE_CONTRACT_POLICY",
+        json.dumps({"publicKey": policy_key}),
+    )
+    with patch(
+        f"{TASK}.collect_signing_params.kubectl.get_configmap",
+        return_value=_mock_configmap(_full_signing_params()),
+    ):
+        result = collect_signing_params.main(
+            ["--default-public-key", "k8s://openshift-pipelines/public-key"]
+        )
+
+    assert result == 0
+    assert (tmp_path / "conformaPubKey").read_text() == policy_key
+
+
+def test_main_uses_default_public_key_when_ecp_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Main falls back to --default-public-key when ENTERPRISE_CONTRACT_POLICY is unset."""
+    from unittest.mock import patch
+
+    _set_result_env_vars(tmp_path, monkeypatch)
+    monkeypatch.delenv("ENTERPRISE_CONTRACT_POLICY", raising=False)
+    with patch(
+        f"{TASK}.collect_signing_params.kubectl.get_configmap",
+        return_value=_mock_configmap({}),
+    ):
+        result = collect_signing_params.main(
+            ["--default-public-key", "k8s://openshift-pipelines/public-key"]
+        )
+
+    assert result == 0
+    assert (tmp_path / "conformaPubKey").read_text() == "k8s://openshift-pipelines/public-key"
+
+
+def test_write_result_files_missing_required_path_raises(tmp_path: Path) -> None:
+    """Missing a required result path still raises KeyError."""
+    result_paths = _make_result_paths(tmp_path)
+    del result_paths["enableKeylessSigning"]
+    with pytest.raises(KeyError, match="enableKeylessSigning"):
+        collect_signing_params.write_result_files({}, result_paths)
+
+
+def test_main_without_result_conforma_pub_key_env_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Main succeeds when RESULT_CONFORMA_PUB_KEY is unset (backwards compatibility)."""
+    from unittest.mock import patch
+
+    _set_result_env_vars(tmp_path, monkeypatch, include_conforma_pub_key=False)
+    monkeypatch.setenv(
+        "ENTERPRISE_CONTRACT_POLICY",
+        json.dumps({"publicKey": "k8s://rhtap-releng-tenant/ibm-public-key"}),
+    )
+    with patch(
+        f"{TASK}.collect_signing_params.kubectl.get_configmap",
+        return_value=_mock_configmap(_full_signing_params()),
+    ):
+        result = collect_signing_params.main([])
+
+    assert result == 0
+    assert not (tmp_path / "conformaPubKey").exists()
+    assert (tmp_path / "enableKeylessSigning").read_text() == "true"
