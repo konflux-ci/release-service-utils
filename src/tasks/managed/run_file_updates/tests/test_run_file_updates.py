@@ -11,6 +11,7 @@ from unittest import mock
 
 import pytest
 
+from release_service_utils.helpers import retry_safety
 from release_service_utils.helpers.internal_request import (
     PIPELINERUN_UID_LABEL,
     SPAWN_OVERHEAD_SECONDS,
@@ -249,8 +250,8 @@ class TestProcessIRResults:
             "jsonBuildInfo": json.dumps({"merge_request": "https://gitlab.com/mr/123"}),
         }
         with mock.patch(f"{TASK}.fetch_results", return_value=results):
-            mr_url = run_file_updates._process_ir_results("test-ir")
-        assert mr_url == "https://gitlab.com/mr/123"
+            mr_result = run_file_updates._process_ir_results("test-ir")
+        assert mr_result == ("https://gitlab.com/mr/123", True)
 
     def test_success_state_also_works(self) -> None:
         """BuildState 'Success' is also accepted."""
@@ -259,8 +260,8 @@ class TestProcessIRResults:
             "jsonBuildInfo": json.dumps({"merge_request": "https://gitlab.com/mr/456"}),
         }
         with mock.patch(f"{TASK}.fetch_results", return_value=results):
-            mr_url = run_file_updates._process_ir_results("test-ir")
-        assert mr_url == "https://gitlab.com/mr/456"
+            mr_result = run_file_updates._process_ir_results("test-ir")
+        assert mr_result == ("https://gitlab.com/mr/456", True)
 
     def test_empty_results_raises_error(self) -> None:
         """Empty results raise FileUpdatesError."""
@@ -286,7 +287,7 @@ class TestProcessIRResults:
         assert "** internalRequestTaskRunName: file-updates-tr" in caplog.text
 
     def test_existing_mr_embedded_in_text(self) -> None:
-        """An existing merge request embedded in text is extracted."""
+        """An existing merge request embedded in text is extracted conservatively."""
         url = "https://gitlab.com/org/up/-/merge_requests/99"
         build_info = (
             "There is an existing MR with the same updates in the repo\n"
@@ -295,15 +296,33 @@ class TestProcessIRResults:
         )
         results = {"buildState": "Succeeded", "jsonBuildInfo": build_info}
         with mock.patch(f"{TASK}.fetch_results", return_value=results):
-            mr_url = run_file_updates._process_ir_results("test-ir")
-        assert mr_url == url
+            mr_result = run_file_updates._process_ir_results("test-ir")
+        assert mr_result == (url, True)
+
+    def test_existing_mr_result_can_explicitly_stay_safe(self) -> None:
+        """An explicit no-write merge request result stays safe to retry."""
+        url = "https://gitlab.com/org/up/-/merge_requests/99"
+        build_info = (
+            "There is an existing MR with the same updates in the repo\n"
+            + json.dumps(
+                {
+                    "merge_request": url,
+                    "merge_request_write_performed": False,
+                }
+            )
+            + "\n"
+        )
+        results = {"buildState": "Succeeded", "jsonBuildInfo": build_info}
+        with mock.patch(f"{TASK}.fetch_results", return_value=results):
+            mr_result = run_file_updates._process_ir_results("test-ir")
+        assert mr_result == (url, False)
 
     def test_no_change_returns_no_url(self) -> None:
         """A no-change success does not invent a merge request URL."""
         results = {"buildState": "Success", "jsonBuildInfo": "nothing needs change\n"}
         with mock.patch(f"{TASK}.fetch_results", return_value=results):
-            mr_url = run_file_updates._process_ir_results("test-ir")
-        assert mr_url is None
+            mr_result = run_file_updates._process_ir_results("test-ir")
+        assert mr_result == (None, False)
 
     def test_malformed_json_build_info(self) -> None:
         """Unrecognized success text raises instead of looking like no change."""
@@ -324,8 +343,8 @@ class TestProcessIRResults:
         build_info = "note {not-json} " + json.dumps({"merge_request": url})
         results = {"buildState": "Succeeded", "jsonBuildInfo": build_info}
         with mock.patch(f"{TASK}.fetch_results", return_value=results):
-            mr_url = run_file_updates._process_ir_results("test-ir")
-        assert mr_url == url
+            mr_result = run_file_updates._process_ir_results("test-ir")
+        assert mr_result == (url, True)
 
     def test_skips_object_without_merge_request(self) -> None:
         """An earlier object without a URL does not hide a later merge request."""
@@ -333,8 +352,8 @@ class TestProcessIRResults:
         build_info = json.dumps({"other": 1}) + " " + json.dumps({"merge_request": url})
         results = {"buildState": "Succeeded", "jsonBuildInfo": build_info}
         with mock.patch(f"{TASK}.fetch_results", return_value=results):
-            mr_url = run_file_updates._process_ir_results("test-ir")
-        assert mr_url == url
+            mr_result = run_file_updates._process_ir_results("test-ir")
+        assert mr_result == (url, True)
 
     def test_failed_state_unparseable_build_info(self) -> None:
         """Failed build info that is not JSON still raises FileUpdatesError."""
@@ -396,9 +415,15 @@ class TestRun:
     """Tests for run()."""
 
     def test_single_file_update_success(
-        self, tmp_path: Path, sample_snapshot: dict, sample_rpa_data: dict
+        self,
+        tmp_path: Path,
+        sample_snapshot: dict,
+        sample_rpa_data: dict,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Single file update completes successfully."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         data_dir = tmp_path / "data"
         data_dir.mkdir()
         _write_json(data_dir / "snapshot.json", sample_snapshot)
@@ -433,6 +458,10 @@ class TestRun:
         assert result_path.read_text().strip() == "https://gitlab.com/mr/1"
         results = json.loads((data_dir / "results" / "file-updates-results.json").read_text())
         assert results["merge_requests"][0]["url"] == "https://gitlab.com/mr/1"
+        report = retry_safety.load_result(retry_safety_path)
+        assert not report.is_safe_to_retry
+        assert not report.unsafe_operation_in_progress
+        assert report.unsafe_operations_completed == 1
 
     def test_multiple_file_updates(self, tmp_path: Path, sample_snapshot: dict) -> None:
         """Multiple file updates are processed sequentially."""
@@ -690,9 +719,15 @@ class TestRun:
         mock_create.assert_called_once()
 
     def test_no_change_success_omits_url(
-        self, tmp_path: Path, sample_snapshot: dict, sample_rpa_data: dict
+        self,
+        tmp_path: Path,
+        sample_snapshot: dict,
+        sample_rpa_data: dict,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A no-change success leaves the merge request results empty."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         data_dir = tmp_path / "data"
         data_dir.mkdir()
         _write_json(data_dir / "snapshot.json", sample_snapshot)
@@ -724,6 +759,58 @@ class TestRun:
         assert result_path.read_text() == ""
         written = json.loads((data_dir / "results" / "file-updates-results.json").read_text())
         assert written["merge_requests"] == []
+        report = retry_safety.load_result(retry_safety_path)
+        assert report.is_safe_to_retry
+        assert not report.unsafe_operation_in_progress
+        assert report.unsafe_operations_completed == 0
+
+    def test_existing_mr_success_records_url_and_stays_safe(
+        self,
+        tmp_path: Path,
+        sample_snapshot: dict,
+        sample_rpa_data: dict,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A reused merge request URL is recorded without blocking retry."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        _write_json(data_dir / "snapshot.json", sample_snapshot)
+        _write_json(data_dir / "rpa.json", sample_rpa_data)
+        (data_dir / "results").mkdir()
+        result_path = tmp_path / "mr_result.txt"
+
+        with (
+            mock.patch(f"{TASK}._evaluate_path_expressions", return_value=[]),
+            mock.patch(f"{TASK}.create", return_value="ir-1"),
+            mock.patch(
+                f"{TASK}._process_ir_results",
+                return_value=("https://gitlab.com/mr/1", False),
+            ),
+        ):
+            run_file_updates.run(
+                data_dir=data_dir,
+                file_updates_path="rpa.json",
+                snapshot_path="snapshot.json",
+                json_key=".spec.data.fileUpdates",
+                results_dir_path="results",
+                request_timeout=900,
+                task_git_url="https://github.com/org/catalog",
+                task_git_revision="main",
+                pipelinerun_uid="pr-123",
+                task_uid="task-456",
+                pipeline_name="process-file-updates",
+                merge_request_url_result_path=result_path,
+            )
+
+        assert result_path.read_text().strip() == "https://gitlab.com/mr/1"
+        written = json.loads((data_dir / "results" / "file-updates-results.json").read_text())
+        assert written["merge_requests"] == [{"url": "https://gitlab.com/mr/1"}]
+        report = retry_safety.load_result(retry_safety_path)
+        assert report.is_safe_to_retry
+        assert not report.unsafe_operation_in_progress
+        assert report.unsafe_operations_completed == 0
 
     def _run_sample(
         self,
@@ -753,9 +840,15 @@ class TestRun:
         )
 
     def test_ir_failure_raises_error(
-        self, tmp_path: Path, sample_snapshot: dict, sample_rpa_data: dict
+        self,
+        tmp_path: Path,
+        sample_snapshot: dict,
+        sample_rpa_data: dict,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A wait error without an InternalRequest name preserves that error."""
+        retry_safety_path = tmp_path / "retry-safety"
+        monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
         data_dir = tmp_path / "data"
         data_dir.mkdir()
         _write_json(data_dir / "snapshot.json", sample_snapshot)
@@ -785,6 +878,10 @@ class TestRun:
                     pipeline_name="process-file-updates",
                     merge_request_url_result_path=result_path,
                 )
+        report = retry_safety.load_result(retry_safety_path)
+        assert not report.is_safe_to_retry
+        assert report.unsafe_operation_in_progress
+        assert report.unsafe_operations_completed == 0
 
     def test_wait_failure_reports_task_error_and_diff(
         self,

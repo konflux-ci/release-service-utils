@@ -16,6 +16,7 @@ import json
 import logging
 import traceback
 
+from release_service_utils.helpers import retry_safety
 from release_service_utils.helpers.internal_request import (
     build_payload as _build_payload,
     cleanup_existing_requests as _cleanup_existing_requests,
@@ -31,7 +32,15 @@ from release_service_utils.helpers.decorators import async_in_executor
 executor = ThreadPoolExecutor()
 
 
-def _create_ir_wrapper(pipeline, params, labels, task_timeout, pipeline_timeout, **kwargs):
+def _create_ir_wrapper(
+    pipeline: str,
+    params: list[tuple[str, str]],
+    labels: list[tuple[str, str]] | None,
+    task_timeout: str,
+    pipeline_timeout: str,
+    *,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
+) -> str:
     """Wrap build_payload + create_internal_request for async executor.
 
     Converts params and labels from list-of-tuples format to dict format.
@@ -42,7 +51,7 @@ def _create_ir_wrapper(pipeline, params, labels, task_timeout, pipeline_timeout,
         labels: List of tuples representing labels for the pipeline run.
         task_timeout: Timeout for individual tasks in the pipeline.
         pipeline_timeout: Timeout for the entire pipeline run.
-        **kwargs: Additional keyword arguments (ignored in this wrapper).
+        retry_safety_recorder: Shared recorder for index publishing requests.
 
     """
     params_dict = dict(params)
@@ -60,7 +69,17 @@ def _create_ir_wrapper(pipeline, params, labels, task_timeout, pipeline_timeout,
         service_account=None,
     )
 
-    return _create_internal_request(payload)
+    details = {"target_index": params_dict.get("targetIndex")}
+    retry_safety_recorder.mark_unsafe_operation_started(
+        "Started submitting an index image publishing request.",
+        details=details,
+    )
+    request_name = _create_internal_request(payload)
+    retry_safety_recorder.mark_unsafe_operation_completed(
+        "Submitted an index image publishing request.",
+        details=details,
+    )
+    return request_name
 
 
 def _wait_for_ir_wrapper(name):
@@ -77,6 +96,19 @@ create_internal_request = async_in_executor(executor)(_create_ir_wrapper)
 wait_for_internal_request = async_in_executor(executor)(_wait_for_ir_wrapper)
 
 PIPELINERUN_LABEL = "internal-services.appstudio.openshift.io/pipelinerun-uid"
+
+
+def cleanup_existing_requests_for_pipeline_run(
+    *,
+    pipeline_run_id: str,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
+) -> None:
+    """Delete prior publishing InternalRequests using shared retry-safety tracking."""
+    _cleanup_existing_requests(
+        pipeline="publish-index-image-pipeline",
+        labels={PIPELINERUN_LABEL: pipeline_run_id},
+        retry_safety_recorder=retry_safety_recorder,
+    )
 
 
 def format_seconds(seconds: int) -> str:
@@ -144,6 +176,7 @@ def make_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     """Run main function to process image publishing requests."""
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     parser = make_parser()
     args = parser.parse_args()
     log = setup_logger(getattr(logging, args.log_level.upper(), logging.INFO))
@@ -159,10 +192,9 @@ def main() -> int:
         components = json.load(f).get("components", [])
 
     # Cleanup existing IRs once before creating any new ones
-    cleanup_labels = {PIPELINERUN_LABEL: args.pipeline_run_id}
-    _cleanup_existing_requests(
-        pipeline="publish-index-image-pipeline",
-        labels=cleanup_labels,
+    cleanup_existing_requests_for_pipeline_run(
+        pipeline_run_id=args.pipeline_run_id,
+        retry_safety_recorder=retry_safety_recorder,
     )
 
     ir_futures = {}
@@ -206,6 +238,7 @@ def main() -> int:
                 labels=labels,
                 task_timeout=task_timeout,
                 pipeline_timeout=pipeline_timeout,
+                retry_safety_recorder=retry_safety_recorder,
             )
             ir_futures[ft] = target
 

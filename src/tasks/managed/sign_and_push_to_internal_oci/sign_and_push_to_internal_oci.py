@@ -15,6 +15,7 @@ from pathlib import Path
 from release_service_utils.helpers import (
     file,
     internal_request,
+    retry_safety,
     tekton,
 )
 from release_service_utils.tasks.managed.push_artifacts_to_cdn import (
@@ -59,6 +60,7 @@ def run(
     quay_url: str = _DEFAULT_QUAY_URL,
 ) -> None:
     """Orchestrate the sign-and-push-to-internal-oci workflow."""
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     snapshot = prepare_snapshot(data_dir / snapshot_path)
     data = file.load_json_dict(data_dir / data_path)
 
@@ -77,6 +79,10 @@ def run(
 
     logger.info("Creating InternalRequest to sign & push to internal oci...")
     try:
+        retry_safety_recorder.mark_unsafe_operation_started(
+            "Started submitting the internal OCI signing and push request.",
+            details={"pipeline_run_uid": pipeline_run_uid},
+        )
         ir_name = internal_request.create(
             "sign-and-push-to-internal-oci",
             params={
@@ -100,6 +106,10 @@ def run(
             pipeline_timeout=_IR_PIPELINE_TIMEOUT,
             task_timeout=_IR_TASK_TIMEOUT,
             finally_timeout=_IR_FINALLY_TIMEOUT,
+        )
+        retry_safety_recorder.mark_unsafe_operation_completed(
+            "Submitted the internal OCI signing and push request.",
+            details={"pipeline_run_uid": pipeline_run_uid},
         )
     except internal_request.InternalRequestWaitError as err:
         raise RuntimeError(str(err)) from err

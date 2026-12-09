@@ -7,6 +7,7 @@ import os
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -19,6 +20,7 @@ DEFAULT_RESULT_ENV_VAR = "RESULT_RETRY_SAFETY"
 MAX_RESULT_BYTES = 4096
 _STARTED_SUMMARY = "Unsafe operation started."
 _COMPLETED_SUMMARY = "Unsafe operation completed."
+_NOT_PERFORMED_SUMMARY = "Unsafe operation did not happen."
 
 
 @dataclass
@@ -70,6 +72,32 @@ class RetrySafetyReport:
         self.unsafe_operation_in_progress = self.unsafe_operations_in_progress_count > 0
         self.unsafe_operations_completed += count
         self.summary = _normalized_summary(summary, _COMPLETED_SUMMARY)
+        self.merge_details(details)
+
+    def mark_unsafe_operation_not_performed(
+        self,
+        summary: str,
+        *,
+        count: int = 1,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Clear one or more outstanding unsafe operations that never mutated state."""
+        if count < 1:
+            raise ValueError("count must be greater than 0")
+
+        self.unsafe_operations_in_progress_count = max(
+            0,
+            self.unsafe_operations_in_progress_count - count,
+        )
+        self.unsafe_operation_in_progress = self.unsafe_operations_in_progress_count > 0
+        self.is_safe_to_retry = (
+            self.unsafe_operation_in_progress is False
+            and self.unsafe_operations_completed == 0
+        )
+        if self.is_safe_to_retry:
+            self.summary = _normalized_summary(summary, DEFAULT_SAFE_SUMMARY)
+        elif self.unsafe_operations_completed == 0:
+            self.summary = _normalized_summary(summary, _NOT_PERFORMED_SUMMARY)
         self.merge_details(details)
 
     def merge_details(self, details: Mapping[str, Any] | None) -> None:
@@ -195,10 +223,39 @@ class RetrySafetyRecorder:
             self.report.mark_unsafe_operation_completed(summary, count=count, details=details)
             self._write_locked()
 
+    def mark_unsafe_operation_not_performed(
+        self,
+        summary: str,
+        *,
+        count: int = 1,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Persist that a started unsafe operation never mutated external state."""
+        with self._lock:
+            self.report.mark_unsafe_operation_not_performed(
+                summary,
+                count=count,
+                details=details,
+            )
+            self._write_locked()
+
     def _write_locked(self) -> None:
         """Write the current report when a Tekton result path is configured."""
         if self.result_path is not None:
             write_result(self.result_path, self.report)
+
+
+def shared_recorder(result_path: str | None) -> RetrySafetyRecorder:
+    """Return one shared recorder instance for a retry-safety result path setting."""
+    if result_path is None or not result_path.strip():
+        return RetrySafetyRecorder.disabled()
+    return _shared_enabled_recorder(result_path)
+
+
+@cache
+def _shared_enabled_recorder(result_path: str) -> RetrySafetyRecorder:
+    """Return one shared recorder instance for a non-empty retry-safety result path."""
+    return RetrySafetyRecorder.from_env()
 
 
 def initialize_result(

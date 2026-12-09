@@ -227,6 +227,36 @@ def test_mark_unsafe_operation_completed_rejects_non_positive_count() -> None:
         report.mark_unsafe_operation_completed("Completed nothing", count=0)
 
 
+def test_mark_unsafe_operation_not_performed_restores_safe_state() -> None:
+    """Restore the default-safe report when started work never mutates external state."""
+    report = retry_safety.RetrySafetyReport()
+
+    report.mark_unsafe_operation_started("Started creating a merge request")
+    report.mark_unsafe_operation_not_performed("No merge request was needed")
+
+    assert report.is_safe_to_retry is True
+    assert report.unsafe_operation_in_progress is False
+    assert report.unsafe_operations_in_progress_count == 0
+    assert report.unsafe_operations_completed == 0
+    assert report.summary == "No merge request was needed"
+
+
+def test_mark_unsafe_operation_not_performed_preserves_prior_unsafe_completion() -> None:
+    """Keep the report unsafe when only one of several started operations is a no-op."""
+    report = retry_safety.RetrySafetyReport()
+
+    report.mark_unsafe_operation_started("Started first write")
+    report.mark_unsafe_operation_started("Started second write")
+    report.mark_unsafe_operation_completed("Completed first write")
+    report.mark_unsafe_operation_not_performed("Second write was a no-op")
+
+    assert report.is_safe_to_retry is False
+    assert report.unsafe_operation_in_progress is False
+    assert report.unsafe_operations_in_progress_count == 0
+    assert report.unsafe_operations_completed == 1
+    assert report.summary == "Completed first write"
+
+
 def test_write_report_round_trips_details(tmp_path: Path) -> None:
     """Persist and reload the full task-result structure without losing details."""
     result_path = tmp_path / "retry-safety"

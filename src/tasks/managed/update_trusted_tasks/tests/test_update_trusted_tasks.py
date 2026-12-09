@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from release_service_utils.helpers import retry_safety
 from release_service_utils.tasks.managed.update_trusted_tasks import update_trusted_tasks
 
 TASK = "release_service_utils.tasks.managed.update_trusted_tasks.update_trusted_tasks"
@@ -209,8 +210,11 @@ def test_run_no_latest(
     mock_copy: MagicMock,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """No :latest exists -- create new bundle."""
+    retry_safety_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
     mock_time.time.return_value = 1234567890.0
     mock_inspect.return_value = subprocess.CompletedProcess([], 1, stdout="", stderr="")
     mock_copy.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
@@ -235,6 +239,43 @@ def test_run_no_latest(
     )
     mock_copy.assert_called_once()
     assert "does not exist" in caplog.text
+    report = retry_safety.load_result(retry_safety_path)
+    assert not report.is_safe_to_retry
+    assert not report.unsafe_operation_in_progress
+    assert report.unsafe_operations_completed == 1
+
+
+@patch(f"{TASK}.skopeo.copy")
+@patch(f"{TASK}.run_cmd_text")
+@patch(f"{TASK}.skopeo.inspect")
+@patch(f"{TASK}.time")
+def test_run_track_failure_records_in_progress(
+    mock_time: MagicMock,
+    mock_inspect: MagicMock,
+    mock_run: MagicMock,
+    mock_copy: MagicMock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Leave trusted-tasks updates in progress when the bundle write fails."""
+    retry_safety_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
+    mock_time.time.return_value = 1234567890.0
+    mock_inspect.return_value = subprocess.CompletedProcess([], 1, stdout="", stderr="")
+    mock_copy.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+    mock_run.side_effect = subprocess.CalledProcessError(1, "ec")
+
+    snapshot = _make_snapshot([_single_component()])
+    snapshot_file = tmp_path / "snapshot.json"
+    _write_snapshot(snapshot_file, snapshot)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        update_trusted_tasks.run(snapshot_file=snapshot_file)
+
+    report = retry_safety.load_result(retry_safety_path)
+    assert not report.is_safe_to_retry
+    assert report.unsafe_operation_in_progress
+    assert report.unsafe_operations_completed == 0
 
 
 @patch(f"{TASK}.skopeo.copy")
