@@ -100,6 +100,40 @@ def flatten_collectors(
     return result
 
 
+def merge_release_data(
+    release: dict[str, Any],
+    release_plan: dict[str, Any],
+    release_plan_admission: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge the data of the release resources into a single document.
+
+    Apply, from lowest to highest precedence, the Release collector results,
+    ``Release.spec.data``, ``ReleasePlan.spec.data`` and
+    ``ReleasePlanAdmission.spec.data``, so a value set on a lower precedence
+    source is inherited unless a higher precedence source overrides it.
+    """
+    logger.info("Generating collectors data")
+    collectors_status = release.get("status", {}).get("collectors", {})
+    _log_json("Collectors status", collectors_status)
+    collectors_result = flatten_collectors(collectors_status)
+    _log_json("Collectors merged", collectors_result)
+
+    logger.info("Fetching merged data json")
+    release_data = release.get("spec", {}).get("data", {})
+    release_plan_data = release_plan.get("spec", {}).get("data", {})
+    rpa_data = release_plan_admission.get("spec", {}).get("data", {})
+
+    merged = json_merge.merge_deep_union_arrays(
+        collectors_result, release_data, _DATA_MERGE_KEYS
+    )
+    _log_json("Merged data after collectors and Release", merged)
+    merged = json_merge.merge_deep_union_arrays(merged, release_plan_data, _DATA_MERGE_KEYS)
+    _log_json("Merged data after ReleasePlan", merged)
+    merged = json_merge.merge_deep_union_arrays(merged, rpa_data, _DATA_MERGE_KEYS)
+    _log_json("Merged data after ReleasePlanAdmission", merged)
+    return merged
+
+
 def transform_snapshot_spec(spec: dict[str, Any]) -> dict[str, Any]:
     """Apply componentGroup fallback and remove application field.
 
@@ -259,25 +293,7 @@ def collect(
     labels = snapshot_json.get("metadata", {}).get("labels", {})
     snapshot_build_id = labels.get("appstudio.openshift.io/build-pipelinerun", "")
 
-    logger.info("Generating collectors data")
-    collectors_status = release_json.get("status", {}).get("collectors", {})
-    _log_json("Collectors status", collectors_status)
-    collectors_result = flatten_collectors(collectors_status)
-    _log_json("Collectors merged", collectors_result)
-
-    logger.info("Fetching merged data json")
-    release_data = release_json.get("spec", {}).get("data", {})
-    release_plan_data = release_plan_json.get("spec", {}).get("data", {})
-    rpa_data = rpa_json.get("spec", {}).get("data", {})
-
-    merged = json_merge.merge_deep_union_arrays(
-        collectors_result, release_data, _DATA_MERGE_KEYS
-    )
-    _log_json("Merged data after collectors and Release", merged)
-    merged = json_merge.merge_deep_union_arrays(merged, release_plan_data, _DATA_MERGE_KEYS)
-    _log_json("Merged data after ReleasePlan", merged)
-    merged = json_merge.merge_deep_union_arrays(merged, rpa_data, _DATA_MERGE_KEYS)
-    _log_json("Merged data after ReleasePlanAdmission", merged)
+    merged = merge_release_data(release_json, release_plan_json, rpa_json)
 
     pipeline_metadata = resolve_pipeline_ref(rpa_json)
     logger.info("Release Pipeline Ref Info:")
