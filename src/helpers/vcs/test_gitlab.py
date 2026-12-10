@@ -139,6 +139,15 @@ def test_clone_project_sparse_without_revision_uses_remote_head(
     [
         ("https://gitlab.com/org/up.git", "org/up"),
         ("org/up", "org/up"),
+        ("git@gitlab.cee.redhat.com:releng/advisories.git", "releng/advisories"),
+        (
+            "ssh://git@gitlab.cee.redhat.com/releng/advisories.git",
+            "releng/advisories",
+        ),
+        (
+            "https://oauth2:sometoken@gitlab.cee.redhat.com/releng/advisories.git",
+            "releng/advisories",
+        ),
     ],
 )
 def test_gitlab_project_path(repository: str, expected: str) -> None:
