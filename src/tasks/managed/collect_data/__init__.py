@@ -12,6 +12,7 @@ from .collect_data import (  # noqa: F401
     collect,
     flatten_collectors,
     main,
+    merge_release_data,
     resolve_pipeline_ref,
     run,
     transform_snapshot_spec,
