@@ -54,6 +54,7 @@ class SnapshotContext:
     revision: str
     origin_repo: str
     container_image: str
+    component_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -386,7 +387,13 @@ def _build_pr_description(
 def _snapshot_from_params(params: TaskParams) -> SnapshotContext:
     """Load snapshot fields from the task snapshot file."""
     snapshot_file = params.data_dir / params.snapshot_path
-    return SnapshotContext(**snapshot.first_component(snapshot_file))
+    fields = snapshot.first_component(snapshot_file)
+    return SnapshotContext(
+        revision=fields["revision"],
+        origin_repo=fields["origin_repo"],
+        container_image=fields["container_image"],
+        component_name=fields["name"],
+    )
 
 
 def _collect_apply_result(snap: SnapshotContext, clone_dir: Path) -> ApplyResult:
@@ -406,6 +413,21 @@ def _collect_apply_result(snap: SnapshotContext, clone_dir: Path) -> ApplyResult
     )
 
 
+def _pr_branch(snap: SnapshotContext, data: dict[str, Any]) -> str:
+    """Return the PR branch, optionally scoped to the released component.
+
+    The default branch is derived from the source repository, so releases of
+    different components built from the same repository share it and overwrite
+    each other's changes. Setting `perComponentPRBranches` in the data gives
+    each component its own branch.
+    """
+    branch = github.branch_name_from_origin_repo(snap.origin_repo)
+    if not data.get("perComponentPRBranches", False) or not snap.component_name:
+        return branch
+    component = snap.component_name.removeprefix(f"{branch}-")
+    return f"{branch}-{component}"
+
+
 def _create_or_update_pr(
     params: TaskParams,
     data: dict[str, Any],
@@ -421,7 +443,7 @@ def _create_or_update_pr(
         return
 
     snap = apply_result.snap
-    branch = github.branch_name_from_origin_repo(snap.origin_repo)
+    branch = _pr_branch(snap, data)
     logger.info(
         "Updating pull request on %s (branch %s, %d files)",
         target_repo,
