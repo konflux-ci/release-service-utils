@@ -537,6 +537,11 @@
       "type": "string",
       "description": "A sandboxed Python script that can alter files in the infra-deployment repo before a PR is created"
     },
+    "perComponentPRBranches": {
+      "type": "boolean",
+      "default": false,
+      "description": "If true, the infra-deployments PR branch includes the snapshot component name"
+    },
     "intention": {
       "type": "string",
       "enum": [
