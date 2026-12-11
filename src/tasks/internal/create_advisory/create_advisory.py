@@ -27,8 +27,9 @@ import tempfile
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from gitlab import Gitlab
 from gitlab.exceptions import GitlabError
@@ -46,6 +47,7 @@ from release_service_utils.helpers import authentication
 from release_service_utils.helpers import file
 from release_service_utils.helpers import http_client
 from release_service_utils.helpers.internal_request import internal_request_results
+from release_service_utils.helpers.retry.retry import retry_with_exponential_backoff
 from release_service_utils.helpers import subprocess_cmd
 from release_service_utils.helpers import tekton
 
@@ -57,7 +59,12 @@ ADVISORY_TEMPLATE_PATH = Path("/home/templates/advisory.yaml.jinja")
 # Shared wait budget for every MR open/merge poll in one task run. Must stay
 # below the create-advisory InternalRequest task timeout (02h00m00s).
 _ADVISORY_MR_MERGE_TIMEOUT_SECONDS = 3300
+_BRANCH_MR_GRACE_SECONDS = 60
 _ADVISORY_APPROVAL_ACTION = "approving the advisory merge request"
+_GIT_REMOTE_TIMEOUT_SECONDS = 30
+_GIT_REMOTE_MAX_ATTEMPTS = 3
+_GIT_REMOTE_ERRORS = (subprocess.CalledProcessError, subprocess.TimeoutExpired)
+_GitResult = TypeVar("_GitResult")
 # Subprocess/git failures append here; on error the tail is copied into RESULT_RESULT.
 _COMMAND_LOG_PATH = Path("/tmp/create_advisory_command_log.txt")
 _GITLAB_API_SCOPE_HINT = (
@@ -435,6 +442,25 @@ def _ensure_advisory_number_unused(
         raise ValueError(msg)
 
 
+def _advisory_yaml_path(repo_root: Path, advisory_base: Path, year: str, number: str) -> Path:
+    if advisory_base.parent.parent == repo_root / "data":
+        return advisory_base / year / number / "advisory.yaml"
+    return advisory_base / year / f"{number}.yaml"
+
+
+def _render_advisory_document(
+    merged: dict[str, Any], portal_advisory_id: str, ship_date: str, work_dir: Path
+) -> dict[str, Any]:
+    rendered_json_path = work_dir / "advisory.json"
+    template_variables = advisory_data.template_context_merge(
+        advisory_data.template_data_for_apply(merged), portal_advisory_id, ship_date
+    )
+    render_template_to_json_file(
+        rendered_json_path, ADVISORY_TEMPLATE_PATH, template_variables, verbose=True
+    )
+    return json.loads(rendered_json_path.read_text(encoding="utf-8"))
+
+
 def _render_and_validate_advisory_yaml(
     *,
     repo_root: Path,
@@ -446,28 +472,7 @@ def _render_and_validate_advisory_yaml(
     stderr_path: Path,
 ) -> str:
     """Apply the Jinja template, validate schema, return repo-relative YAML path."""
-    rendered_json_path = work_dir / "advisory.json"
-    logger.info(
-        "rendering advisory.yaml from %s for portal id %s into %s",
-        ADVISORY_TEMPLATE_PATH,
-        portal_advisory_id,
-        new_advisory_yaml_path,
-    )
-
-    # Template expects a wrapped shape and portal id like "2025:1602" (year + live id).
-    wrapped_advisory = advisory_data.template_data_for_apply(merged)
-    template_variables = advisory_data.template_context_merge(
-        wrapped_advisory, portal_advisory_id, ship_date
-    )
-    render_template_to_json_file(
-        rendered_json_path,
-        ADVISORY_TEMPLATE_PATH,
-        template_variables,
-        verbose=True,
-    )
-
-    # Repo stores advisory.yaml; render via JSON first so types match the template output.
-    templated_dict = json.loads(rendered_json_path.read_text(encoding="utf-8"))
+    templated_dict = _render_advisory_document(merged, portal_advisory_id, ship_date, work_dir)
     new_advisory_yaml_path.write_text(
         advisory_data.json_dict_to_yaml_text(templated_dict),
         encoding="utf-8",
@@ -526,14 +531,104 @@ def _advisory_merge_request_description(
     )
 
 
-def _advisory_yaml_path_from_merge_request(merge_request: Any) -> str | None:
-    """Return the repo-relative advisory YAML path from MR changes, if any."""
-    changes = merge_request.changes()
-    for change in changes.get("changes", []):
-        new_path = change.get("new_path") or ""
-        if advisory_data.is_advisory_path(new_path):
-            return new_path
-    return None
+def _validate_recovered_advisory(
+    revision: str,
+    *,
+    repo_root: Path,
+    advisory_base: Path,
+    work_dir: Path,
+    decoded: dict[str, Any],
+    content_file: Path,
+    content_list_path: str,
+    config_map_name: str,
+    stderr_path: Path,
+) -> str | None:
+    """Verify the complete committed change against the advisory this run would render."""
+    action = f"validating recovered advisory revision {revision}"
+    target_ref = f"refs/heads/{gitlab.DEFAULT_BRANCH}"
+    tracking_ref = f"refs/remotes/origin/{gitlab.DEFAULT_BRANCH}"
+    try:
+        # Recovery needs the commit object, while branch probes only need its SHA.
+        _retry_git_operation(
+            lambda: git.fetch(
+                repo_root,
+                "origin",
+                f"+{target_ref}:{tracking_ref}",
+                revision,
+                stderr_path=stderr_path,
+                timeout=_GIT_REMOTE_TIMEOUT_SECONDS,
+            )
+        )
+        target_sha = git.rev_parse(repo_root, tracking_ref, stderr_path=stderr_path)
+        path = _retry_git_operation(
+            lambda: git.single_added_regular_file(
+                repo_root,
+                target_sha,
+                revision,
+                stderr_path=stderr_path,
+                fetch_timeout=_GIT_REMOTE_TIMEOUT_SECONDS,
+            )
+        )
+        if path is None:
+            return None
+        if not advisory_data.is_advisory_path(path):
+            raise ValueError("expected exactly one new advisory YAML file")
+        actual = git.show_file(repo_root, revision, path, stderr_path=stderr_path)
+        document = yaml.safe_load(actual)
+        metadata = document.get("metadata") if isinstance(document, dict) else None
+        if not isinstance(metadata, dict):
+            raise ValueError("advisory metadata is missing")
+        name, ship_date = metadata.get("name"), metadata.get("ship_date")
+        if not isinstance(name, str) or not re.fullmatch(r"[0-9]{4}:[0-9]{4,}", name):
+            raise ValueError("invalid advisory name")
+        year, number = name.split(":")
+        requested_live_id = decoded.get("live_id")
+        if requested_live_id is not None and number != f"{int(requested_live_id):04d}":
+            raise ValueError("advisory number does not match the requested live ID")
+        if not isinstance(ship_date, str) or (
+            datetime.strptime(ship_date, "%Y-%m-%dT%H:%M:%SZ").strftime("%Y") != year
+        ):
+            raise ValueError("ship date does not match the advisory year")
+        if (
+            path
+            != _advisory_yaml_path(repo_root, advisory_base, year, number)
+            .relative_to(repo_root)
+            .as_posix()
+        ):
+            raise ValueError("advisory path does not match its tenant and name")
+        merged = _build_merged_advisory_with_signing_key(
+            decoded, content_file, content_list_path, config_map_name, stderr_path=stderr_path
+        )
+        rendered = _render_advisory_document(merged, name, ship_date, work_dir)
+        if actual != advisory_data.json_dict_to_yaml_text(rendered):
+            raise ValueError("advisory content does not match this release")
+    except (ValueError, yaml.YAMLError, subprocess.SubprocessError) as exc:
+        raise tekton.CheckStepError(action, exc) from exc
+    return path
+
+
+def _advisory_merge_request_sha(
+    merge_request: Any,
+    *,
+    source_branch: str,
+) -> str:
+    """Require an MR from this project's advisory branch into main."""
+    sha = getattr(merge_request, "sha", None)
+    project_id = getattr(merge_request, "project_id", None)
+    if (
+        not isinstance(sha, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", sha)
+        or project_id is None
+        or getattr(merge_request, "source_project_id", None) != project_id
+        or getattr(merge_request, "target_project_id", None) != project_id
+        or getattr(merge_request, "source_branch", None) != source_branch
+        or getattr(merge_request, "target_branch", None) != gitlab.DEFAULT_BRANCH
+    ):
+        detail = ValueError(f"unexpected project, branch or revision for {source_branch}")
+        raise tekton.CheckStepError(
+            "validating the advisory merge request", detail
+        ) from detail
+    return sha
 
 
 def _sync_main_and_finish_if_published(
@@ -576,27 +671,6 @@ def _sync_main_and_finish_if_published(
         url_prefix=url_prefix,
         stderr_path=stderr_path,
         result_paths=result_paths,
-    )
-
-
-def _write_success_from_published_yaml(
-    repo_root: Path,
-    yaml_repo_path: str,
-    git_repo: str,
-    url_prefix: str,
-    result_paths: dict[str, Path],
-    *,
-    stderr_path: Path,
-) -> None:
-    """Load a merged advisory YAML from *main* and write success results."""
-    git.sync_to_origin_main(repo_root, stderr_path=stderr_path)
-    published_doc = advisory_data.load_advisory_yaml(repo_root / yaml_repo_path)
-    advisory_type = advisory_data.get_advisory_spec_type(published_doc)
-    advisory_name = advisory_data.get_advisory_metadata_name(published_doc)
-    _write_success_results(
-        result_paths,
-        customer_portal_url=_customer_portal_url(url_prefix, advisory_type, advisory_name),
-        gitlab_raw_url=gitlab.raw_file_url(git_repo, yaml_repo_path),
     )
 
 
@@ -643,51 +717,11 @@ def _release_claimed_work(
         )
 
 
-def _is_claim_only_branch(
-    repo_root: Path,
-    source_branch: str,
-    *,
-    stderr_path: Path,
-) -> bool:
-    """Return True when *source_branch* has no commits beyond origin/main.
-
-    A claim branch is created at main with no advisory commits. It remains
-    claim-only after main advances: the claim tip is still an ancestor of
-    ``origin/main``. A branch that holds advisory work has commits that are
-    not on main, so the tip is not an ancestor.
-    """
-    branch_sha = git.remote_branch_sha(
-        repo_root,
-        source_branch,
-        stderr_path=stderr_path,
-    )
-    if branch_sha is None:
-        return False
-    main_sha = git.remote_branch_sha(
-        repo_root,
-        gitlab.DEFAULT_BRANCH,
-        stderr_path=stderr_path,
-    )
-    if main_sha is None:
-        return False
-    return git.is_ancestor(
-        repo_root,
-        branch_sha,
-        f"origin/{gitlab.DEFAULT_BRANCH}",
-        stderr_path=stderr_path,
-    )
-
-
-def _recover_after_merge_request_wait_timeout(
+def _recover_advisory_branch(
     *,
     gitlab_client: Gitlab,
     credentials: gitlab.GitLabCredentials,
     repo_root: Path,
-    work_dir: Path,
-    decoded: dict[str, Any],
-    advisory_base: Path,
-    content_list_path: str,
-    content_type: str,
     source_branch: str,
     component_group: str,
     internal_request_pr_name: str,
@@ -696,64 +730,38 @@ def _recover_after_merge_request_wait_timeout(
     stderr_path: Path,
     result_paths: dict[str, Path],
     deadline: float,
+    finish_if_published: Callable[[], bool],
+    validate_revision: Callable[[str], str | None],
+    merge_request: Any = None,
 ) -> bool:
-    """Sync main, rerun idempotency, and join advisory work on *source_branch*.
-
-    Used after an MR wait times out or when the branch could not be claimed.
-    Leave an unowned claim-only branch to its original task. Branches with
-    advisory commits get an MR.
-    """
-    # The timed-out MR may still have merged after we stopped waiting. Re-sync
-    # main and finish if the advisory is already published there.
-    if _sync_main_and_finish_if_published(
-        repo_root=repo_root,
-        work_dir=work_dir,
-        decoded=decoded,
-        advisory_base=advisory_base,
-        content_list_path=content_list_path,
-        content_type=content_type,
-        git_repo=credentials.git_repo,
-        url_prefix=url_prefix,
-        stderr_path=stderr_path,
-        result_paths=result_paths,
-    ):
+    """Recover a validated advisory branch or finish if it was already published."""
+    if merge_request is None and finish_if_published():
         return True
 
-    # No remote branch left: either we released a claim-only tip above, or
-    # another run cleaned it up. Caller should start a fresh claim.
-    if not git.remote_branch_exists(
-        repo_root,
-        source_branch,
-        stderr_path=stderr_path,
-    ):
+    revision = _remote_advisory_tip(repo_root, source_branch, stderr_path)
+    if revision is None:
         return False
-
-    # Branch still claim-only after sync (e.g. race with another claimer). Do
-    # not open an MR for an empty tip; let the caller reclaim instead.
-    if _is_claim_only_branch(
-        repo_root,
-        source_branch,
-        stderr_path=stderr_path,
-    ):
+    yaml_repo_path = validate_revision(revision)
+    if yaml_repo_path is None:
         return False
-
-    # Branch has advisory commits: join that work by ensuring an MR exists and
-    # waiting out the remaining shared merge deadline.
-    merge_request = gitlab.get_or_create_merge_request(
-        gitlab_client,
-        credentials.git_repo,
-        source_branch=source_branch,
-        target_branch=gitlab.DEFAULT_BRANCH,
-        title=_advisory_merge_request_title(
-            component_group,
-            internal_request_pr_name,
-        ),
-        description=_advisory_merge_request_description(
-            component_group,
-            internal_request_pr_name,
-            task_run_name,
-        ),
-    )
+    if merge_request is None:
+        merge_request = gitlab.get_or_create_merge_request(
+            gitlab_client,
+            credentials.git_repo,
+            source_branch=source_branch,
+            target_branch=gitlab.DEFAULT_BRANCH,
+            title=_advisory_merge_request_title(
+                component_group,
+                internal_request_pr_name,
+            ),
+            description=_advisory_merge_request_description(
+                component_group,
+                internal_request_pr_name,
+                task_run_name,
+            ),
+        )
+    if _advisory_merge_request_sha(merge_request, source_branch=source_branch) != revision:
+        raise ValueError(f"branch {source_branch} changed during advisory recovery; retry")
     _finish_from_merged_merge_request(
         gitlab_client=gitlab_client,
         credentials=credentials,
@@ -765,11 +773,19 @@ def _recover_after_merge_request_wait_timeout(
         result_paths=result_paths,
         deadline=deadline,
         owns_advisory_branch=False,
+        yaml_repo_path=yaml_repo_path,
+        expected_sha=revision,
     )
     return True
 
 
-def _approve_advisory_merge_request(merge_request: Any, *, deadline: float) -> None:
+def _approve_advisory_merge_request(
+    merge_request: Any,
+    *,
+    deadline: float,
+    expected_sha: str,
+    source_branch: str,
+) -> None:
     """Approve the advisory MR with the existing GitLab credentials."""
     if merge_request.state == "merged":
         return
@@ -785,6 +801,15 @@ def _approve_advisory_merge_request(merge_request: Any, *, deadline: float) -> N
                     timeout=min(30, _timeout_seconds_until(deadline)),
                     max_retries=0,
                 )
+                if (
+                    _advisory_merge_request_sha(
+                        current_merge_request, source_branch=source_branch
+                    )
+                    != expected_sha
+                ):
+                    raise ValueError(
+                        "advisory merge request revision changed; retry to revalidate"
+                    )
                 if current_merge_request.state == "merged":
                     return
                 approval_state = current_merge_request.approvals.get(
@@ -794,15 +819,13 @@ def _approve_advisory_merge_request(merge_request: Any, *, deadline: float) -> N
                 # A previous submission may have succeeded despite a lost response.
                 if approval_state.user_has_approved:
                     return
-                if not current_merge_request.sha:
-                    raise ValueError("advisory merge request has no HEAD SHA to approve")
                 logger.info(
                     "approving advisory merge request %s", current_merge_request.web_url
                 )
                 is_submitting = True
                 # Bind approval to this revision, including while GitLab processes its diff.
                 current_merge_request.approve(
-                    sha=current_merge_request.sha,
+                    sha=expected_sha,
                     timeout=min(30, _timeout_seconds_until(deadline)),
                     max_retries=0,
                 )
@@ -841,16 +864,14 @@ def _finish_from_merged_merge_request(
     stderr_path: Path,
     result_paths: dict[str, Path],
     deadline: float,
-    yaml_repo_path: str | None = None,
-    advisory_type: str | None = None,
-    advisory_name: str | None = None,
+    yaml_repo_path: str,
+    expected_sha: str,
     owns_advisory_branch: bool = True,
 ) -> str:
     """Merge *merge_request* and write success only after the YAML is on main.
 
-    Do not trust known *advisory_type* / *advisory_name* alone — sync main and
-    require the file before reporting Success. A task reusing another run's MR
-    can queue it if needed, but cannot cancel auto-merge or delete its branch.
+    A task reusing another run's MR can queue it if needed. Cleanup is reserved
+    for a run that owns the branch and queued the validated revision.
     """
     mr_url = getattr(merge_request, "web_url", None) or str(getattr(merge_request, "iid", "?"))
     logger.info(
@@ -858,7 +879,12 @@ def _finish_from_merged_merge_request(
         mr_url,
         source_branch,
     )
-    _approve_advisory_merge_request(merge_request, deadline=deadline)
+    _approve_advisory_merge_request(
+        merge_request,
+        deadline=deadline,
+        expected_sha=expected_sha,
+        source_branch=source_branch,
+    )
     logger.info("approval completed for advisory merge request %s", mr_url)
     train_attempt = gitlab.MergeTrainAttempt()
     try:
@@ -872,42 +898,57 @@ def _finish_from_merged_merge_request(
             train_attempt=train_attempt,
             cleanup_on_conflict=owns_advisory_branch,
             retry_failed_pipeline=not owns_advisory_branch,
+            expected_sha=expected_sha,
         )
     except (GitlabError, requests.RequestException, RuntimeError, TimeoutError) as merge_error:
-        # Only the run that claimed the branch may cancel its train request.
-        # Another run may still be relying on a reused MR, even if we queued it.
         logger.warning("advisory merge wait failed for %s: %s", mr_url, merge_error)
-        cancel_error: Exception | None = None
-        if owns_advisory_branch and train_attempt.queued_by_this_run:
-            try:
-                gitlab.cancel_merge_request_auto_merge(
-                    gitlab_client,
-                    credentials.git_repo,
-                    merge_request,
-                    request_timeout=30,
-                )
-            except (GitlabError, requests.RequestException, RuntimeError) as exc:
-                cancel_error = exc
-                logger.warning("could not cancel auto-merge for %s: %s", mr_url, exc)
-        elif not owns_advisory_branch or train_attempt.may_merge_without_this_run:
-            logger.info("leaving unowned merge train state unchanged for %s", mr_url)
-        try:
+
+        def refresh_pinned_mr() -> Any:
             fresh = merge_request.manager.get(
                 merge_request.get_id(), timeout=30, max_retries=0
             )
+            if _advisory_merge_request_sha(fresh, source_branch=source_branch) != expected_sha:
+                raise RuntimeError(
+                    "advisory merge request revision changed; retry to revalidate"
+                )
+            return fresh
+
+        try:
+            fresh = refresh_pinned_mr()
         except (GitlabError, requests.RequestException) as exc:
             raise RuntimeError(
                 f"could not confirm whether {mr_url} merged after the merge wait; "
                 "check the merge request before retrying"
             ) from exc
+
         if fresh.state == "merged":
             merge_request._update_attrs({"state": "merged"})
-            logger.info("advisory merge request %s merged during cleanup", mr_url)
-        elif cancel_error is not None:
-            raise RuntimeError(
-                f"could not cancel auto-merge for {mr_url}; it may merge after "
-                "this task fails, so check the merge request before retrying"
-            ) from cancel_error
+        elif owns_advisory_branch and train_attempt.queued_by_this_run:
+            cancel_error = merge_error
+            try:
+                cancelled = gitlab.cancel_merge_request_auto_merge(
+                    gitlab_client, credentials.git_repo, fresh, request_timeout=30
+                )
+            except (GitlabError, requests.RequestException, RuntimeError) as exc:
+                cancel_error = exc
+            else:
+                if cancelled:
+                    raise
+
+            # GitLab may have merged the advisory while the cancellation was in flight.
+            uncertainty = f"auto-merge cancellation for {mr_url} is uncertain; check the MR"
+            try:
+                fresh = refresh_pinned_mr()
+            except (
+                GitlabError,
+                requests.RequestException,
+                RuntimeError,
+                tekton.CheckStepError,
+            ) as exc:
+                raise RuntimeError(uncertainty) from exc
+            if fresh.state != "merged":
+                raise RuntimeError(uncertainty) from cancel_error
+            merge_request._update_attrs({"state": "merged"})
         elif not owns_advisory_branch or train_attempt.may_merge_without_this_run:
             raise RuntimeError(
                 f"{merge_error}; merge request {mr_url} may still merge after this "
@@ -919,35 +960,22 @@ def _finish_from_merged_merge_request(
         msg = f"merge request {mr_url} is not merged"
         err = RuntimeError(msg)
         raise tekton.CheckStepError("merging the advisory merge request", err) from err
-    if yaml_repo_path is None:
-        yaml_repo_path = _advisory_yaml_path_from_merge_request(merge_request)
-    if yaml_repo_path is None:
-        msg = f"merge request {mr_url} does not contain an advisory.yaml path"
-        err = RuntimeError(msg)
-        raise tekton.CheckStepError("merging the advisory merge request", err) from err
-    # Confirm the advisory landed on main before reporting Success. Known
-    # type/name from this run is not enough while an MR may still be open.
     git.sync_to_origin_main(repo_root, stderr_path=stderr_path)
     published_path = repo_root / yaml_repo_path
     if not published_path.is_file():
         msg = f"advisory {yaml_repo_path} not found on main after merging {mr_url}"
         err = RuntimeError(msg)
         raise tekton.CheckStepError("merging the advisory merge request", err) from err
-    if advisory_type and advisory_name:
-        _write_success_results(
-            result_paths,
-            customer_portal_url=_customer_portal_url(url_prefix, advisory_type, advisory_name),
-            gitlab_raw_url=gitlab.raw_file_url(credentials.git_repo, yaml_repo_path),
-        )
-    else:
-        _write_success_from_published_yaml(
-            repo_root,
-            yaml_repo_path,
-            credentials.git_repo,
+    published_doc = advisory_data.load_advisory_yaml(published_path)
+    _write_success_results(
+        result_paths,
+        customer_portal_url=_customer_portal_url(
             url_prefix,
-            result_paths,
-            stderr_path=stderr_path,
-        )
+            advisory_data.get_advisory_spec_type(published_doc),
+            advisory_data.get_advisory_metadata_name(published_doc),
+        ),
+        gitlab_raw_url=gitlab.raw_file_url(credentials.git_repo, yaml_repo_path),
+    )
     return yaml_repo_path
 
 
@@ -956,11 +984,6 @@ def _try_finish_via_existing_merge_request(
     gitlab_client: Gitlab,
     credentials: gitlab.GitLabCredentials,
     repo_root: Path,
-    work_dir: Path,
-    decoded: dict[str, Any],
-    advisory_base: Path,
-    content_list_path: str,
-    content_type: str,
     source_branch: str,
     component_group: str,
     internal_request_pr_name: str,
@@ -969,6 +992,8 @@ def _try_finish_via_existing_merge_request(
     stderr_path: Path,
     result_paths: dict[str, Path],
     deadline: float,
+    finish_if_published: Callable[[], bool],
+    validate_revision: Callable[[str], str | None],
 ) -> bool:
     """Wait for an in-flight MR when *source_branch* already exists.
 
@@ -990,12 +1015,14 @@ def _try_finish_via_existing_merge_request(
             merge_request = None
         else:
             _reraise_gitlab_api_error(exc)
-    branch_exists = git.remote_branch_exists(
-        repo_root,
-        source_branch,
-        stderr_path=stderr_path,
-    )
-    if merge_request is None and not branch_exists:
+    if merge_request is None and not _retry_git_operation(
+        lambda: git.remote_branch_exists(
+            repo_root,
+            source_branch,
+            stderr_path=stderr_path,
+            timeout=_GIT_REMOTE_TIMEOUT_SECONDS,
+        )
+    ):
         # Fresh create path: the caller already walked main after clone. Concurrent
         # publishes while we claimed are handled by the post-claim sync check.
         logger.info(
@@ -1011,41 +1038,80 @@ def _try_finish_via_existing_merge_request(
                 gitlab_client,
                 credentials.git_repo,
                 source_branch,
-                timeout_seconds=_timeout_seconds_until(deadline),
+                # A branch may only hold a claim. Leave time to recover or merge.
+                timeout_seconds=min(
+                    _BRANCH_MR_GRACE_SECONDS, _timeout_seconds_until(deadline)
+                ),
             )
-        except TimeoutError:
-            return _recover_after_merge_request_wait_timeout(
-                gitlab_client=gitlab_client,
-                credentials=credentials,
-                repo_root=repo_root,
-                work_dir=work_dir,
-                decoded=decoded,
-                advisory_base=advisory_base,
-                content_list_path=content_list_path,
-                content_type=content_type,
-                source_branch=source_branch,
-                component_group=component_group,
-                internal_request_pr_name=internal_request_pr_name,
-                task_run_name=task_run_name,
-                url_prefix=url_prefix,
-                stderr_path=stderr_path,
-                result_paths=result_paths,
-                deadline=deadline,
+        except TimeoutError as exc:
+            # Recovery can create the MR if the branch already holds the advisory.
+            logger.info(
+                "MR wait for %s timed out; checking for advisory work: %s", source_branch, exc
             )
 
-    _finish_from_merged_merge_request(
+    return _recover_advisory_branch(
         gitlab_client=gitlab_client,
         credentials=credentials,
         repo_root=repo_root,
-        merge_request=merge_request,
         source_branch=source_branch,
+        component_group=component_group,
+        internal_request_pr_name=internal_request_pr_name,
+        task_run_name=task_run_name,
         url_prefix=url_prefix,
         stderr_path=stderr_path,
         result_paths=result_paths,
         deadline=deadline,
-        owns_advisory_branch=False,
+        finish_if_published=finish_if_published,
+        validate_revision=validate_revision,
+        merge_request=merge_request,
     )
-    return True
+
+
+def _retry_git_operation(operation: Callable[[], _GitResult]) -> _GitResult:
+    """Retry a Git push or reconciliation read after a transient failure."""
+    return retry_with_exponential_backoff(
+        operation,
+        max_attempts=_GIT_REMOTE_MAX_ATTEMPTS,
+        retry_on=_GIT_REMOTE_ERRORS,
+        retry_if=git.is_transient_git_error,
+    )
+
+
+def _remote_advisory_tip(repo_root: Path, branch: str, stderr_path: Path) -> str | None:
+    """Read the SHA used to check an advisory branch."""
+    return _retry_git_operation(
+        lambda: git.remote_branch_sha(
+            repo_root, branch, stderr_path=stderr_path, timeout=_GIT_REMOTE_TIMEOUT_SECONDS
+        )
+    )
+
+
+def _push_or_read_remote_tip(
+    push: Callable[[], None],
+    repo_root: Path,
+    branch: str,
+    stderr_path: Path,
+    *,
+    claim_sha: str | None = None,
+) -> str | None:
+    """Retry an interrupted push unless the remote tip has already advanced."""
+
+    def attempt() -> str | None:
+        try:
+            push()
+        except _GIT_REMOTE_ERRORS as push_error:
+            try:
+                tip = _remote_advisory_tip(repo_root, branch, stderr_path)
+            except _GIT_REMOTE_ERRORS as probe_error:
+                raise tekton.CheckStepError(
+                    f"confirming push to advisory branch {branch}", push_error
+                ) from probe_error
+            if tip is None or tip == claim_sha:
+                raise
+            return tip
+        return None
+
+    return _retry_git_operation(attempt)
 
 
 def _claim_source_branch(
@@ -1072,17 +1138,23 @@ def _claim_source_branch(
     )
     claim_commit_sha = git.rev_parse(repo_root, "HEAD", stderr_path=stderr_path)
     logger.info("pushing new branch %s at %s", source_branch, claim_commit_sha)
-    try:
-        git.push_new_branch(repo_root, source_branch, stderr_path=stderr_path)
-    except subprocess.CalledProcessError:
-        if git.remote_branch_exists(
+
+    existing_tip = _push_or_read_remote_tip(
+        partial(
+            git.push_new_branch,
             repo_root,
             source_branch,
             stderr_path=stderr_path,
-        ):
-            logger.info("branch %s already exists on the remote", source_branch)
-            return False, None
-        raise
+            timeout=_GIT_REMOTE_TIMEOUT_SECONDS,
+        ),
+        repo_root,
+        source_branch,
+        stderr_path,
+    )
+    if existing_tip is not None:
+        # Two claimers may start from the same main SHA.
+        logger.info("branch %s already exists on the remote", source_branch)
+        return False, None
     logger.info("claimed branch %s at %s", source_branch, claim_commit_sha)
     return True, claim_commit_sha
 
@@ -1099,8 +1171,6 @@ def _commit_and_merge_new_advisory(
     url_prefix: str,
     result_paths: dict[str, Path],
     *,
-    advisory_type: str,
-    advisory_name: str,
     deadline: float,
     claim_commit_sha: str | None = None,
     claim_holder: dict[str, Any] | None = None,
@@ -1127,60 +1197,30 @@ def _commit_and_merge_new_advisory(
         commit_message,
         stderr_path=stderr_path,
     )
+    expected_sha = git.rev_parse(repo_root, "HEAD", stderr_path=stderr_path)
+    # Once a push starts, its remote update can outlive the local process.
+    if claim_holder is not None:
+        claim_holder["branch"] = None
     logger.info("pushing branch %s", source_branch)
-    try:
-        git.push(repo_root, source_branch, stderr_path=stderr_path)
-    except subprocess.CalledProcessError as push_error:
-        remote_sha = git.remote_branch_sha(
+    tip = _push_or_read_remote_tip(
+        partial(
+            git.push,
             repo_root,
             source_branch,
             stderr_path=stderr_path,
+            timeout=_GIT_REMOTE_TIMEOUT_SECONDS,
+        ),
+        repo_root,
+        source_branch,
+        stderr_path,
+        claim_sha=claim_commit_sha,
+    )
+    if tip is not None and tip != expected_sha:
+        raise ValueError(
+            f"branch {source_branch} advanced to {tip} during the push; "
+            "retry to validate the new revision"
         )
-        if remote_sha is None:
-            raise
-        local_sha = git.rev_parse(repo_root, "HEAD", stderr_path=stderr_path)
-        if claim_commit_sha is not None and remote_sha == claim_commit_sha:
-            raise push_error
-        if remote_sha != local_sha:
-            # The remote now has advisory work from another run. Neither the
-            # losing pusher nor its finalizer may delete that branch.
-            if claim_holder is not None:
-                claim_holder["branch"] = None
-            merge_request = gitlab.wait_for_open_merge_request_by_source_branch(
-                gitlab_client,
-                credentials.git_repo,
-                source_branch,
-                timeout_seconds=_timeout_seconds_until(deadline),
-            )
-            remote_yaml_path = _advisory_yaml_path_from_merge_request(merge_request)
-            if remote_yaml_path is not None and remote_yaml_path != yaml_repo_path:
-                return _finish_from_merged_merge_request(
-                    gitlab_client=gitlab_client,
-                    credentials=credentials,
-                    repo_root=repo_root,
-                    merge_request=merge_request,
-                    source_branch=source_branch,
-                    url_prefix=url_prefix,
-                    stderr_path=stderr_path,
-                    result_paths=result_paths,
-                    deadline=deadline,
-                    owns_advisory_branch=False,
-                )
-            if remote_yaml_path != yaml_repo_path:
-                msg = (
-                    f"branch {source_branch} exists but its merge request does not "
-                    f"contain {yaml_repo_path}"
-                )
-                err = RuntimeError(msg)
-                raise tekton.CheckStepError(
-                    "joining the competing advisory merge request",
-                    err,
-                ) from err
 
-    # The advisory commit is now remote. Keep it available for a retry even if
-    # MR creation, approval, or merge fails after this point.
-    if claim_holder is not None:
-        claim_holder["branch"] = None
     logger.info("creating or reusing merge request for branch %s", source_branch)
     merge_request = gitlab.get_or_create_merge_request(
         gitlab_client,
@@ -1208,8 +1248,7 @@ def _commit_and_merge_new_advisory(
         result_paths=result_paths,
         deadline=deadline,
         yaml_repo_path=yaml_repo_path,
-        advisory_type=advisory_type,
-        advisory_name=advisory_name,
+        expected_sha=expected_sha,
     )
 
 
@@ -1220,7 +1259,6 @@ def _create_new_advisory(
     repo_root: Path,
     advisory_base: Path,
     merged: dict[str, Any],
-    decoded: dict[str, Any],
     year: str,
     advisory_number_segment: str,
     portal_advisory_id: str,
@@ -1240,12 +1278,9 @@ def _create_new_advisory(
         portal_advisory_id,
         params["component_group"],
     )
-    if advisory_base.parent.parent == repo_root / "data":
-        new_advisory_yaml_path = (
-            advisory_base / year / advisory_number_segment / "advisory.yaml"
-        )
-    else:
-        new_advisory_yaml_path = advisory_base / year / f"{advisory_number_segment}.yaml"
+    new_advisory_yaml_path = _advisory_yaml_path(
+        repo_root, advisory_base, year, advisory_number_segment
+    )
     logger.info(
         "creating new advisory %s in %s on branch %s",
         portal_advisory_id,
@@ -1263,10 +1298,6 @@ def _create_new_advisory(
         work_dir=work_dir,
         stderr_path=stderr_path,
     )
-    advisory_type = str(merged.get("type") or decoded.get("type") or "")
-    if not advisory_type:
-        msg = "advisory type is required to build the customer portal URL"
-        raise ValueError(msg)
     _commit_and_merge_new_advisory(
         gitlab_client,
         credentials,
@@ -1278,8 +1309,6 @@ def _create_new_advisory(
         params["task_run_name"],
         url_prefix,
         result_paths,
-        advisory_type=advisory_type,
-        advisory_name=portal_advisory_id,
         deadline=deadline,
         claim_commit_sha=claim_commit_sha,
         claim_holder=claim_holder,
@@ -1366,15 +1395,34 @@ def run_create_advisory(
         gitlab_client = gitlab.client_from_credentials(credentials)
         source_branch = _advisory_source_branch(params["origin"], content_file)
         logger.info("using advisory source branch %s", source_branch)
-        if _try_finish_via_existing_merge_request(
-            gitlab_client=gitlab_client,
-            credentials=credentials,
+        finish_if_published = partial(
+            _sync_main_and_finish_if_published,
             repo_root=repo_root,
             work_dir=work_dir,
             decoded=decoded,
             advisory_base=advisory_base,
             content_list_path=content_list_path,
             content_type=params["content_type"],
+            git_repo=credentials.git_repo,
+            url_prefix=url_prefix,
+            stderr_path=stderr_path,
+            result_paths=result_paths,
+        )
+        validate_revision = partial(
+            _validate_recovered_advisory,
+            repo_root=repo_root,
+            advisory_base=advisory_base,
+            work_dir=work_dir,
+            decoded=decoded,
+            content_file=content_file,
+            content_list_path=content_list_path,
+            config_map_name=params["config_map_name"],
+            stderr_path=stderr_path,
+        )
+        if _try_finish_via_existing_merge_request(
+            gitlab_client=gitlab_client,
+            credentials=credentials,
+            repo_root=repo_root,
             source_branch=source_branch,
             component_group=params["component_group"],
             internal_request_pr_name=params["internal_request_pr_name"],
@@ -1383,6 +1431,8 @@ def run_create_advisory(
             stderr_path=stderr_path,
             result_paths=result_paths,
             deadline=merge_deadline,
+            finish_if_published=finish_if_published,
+            validate_revision=validate_revision,
         ):
             logger.info("finished from an existing advisory merge request")
             return
@@ -1399,15 +1449,10 @@ def run_create_advisory(
             stderr_path=stderr_path,
         )
         if not claimed:
-            if _recover_after_merge_request_wait_timeout(
+            if _recover_advisory_branch(
                 gitlab_client=gitlab_client,
                 credentials=credentials,
                 repo_root=repo_root,
-                work_dir=work_dir,
-                decoded=decoded,
-                advisory_base=advisory_base,
-                content_list_path=content_list_path,
-                content_type=params["content_type"],
                 source_branch=source_branch,
                 component_group=params["component_group"],
                 internal_request_pr_name=params["internal_request_pr_name"],
@@ -1416,34 +1461,22 @@ def run_create_advisory(
                 stderr_path=stderr_path,
                 result_paths=result_paths,
                 deadline=merge_deadline,
+                finish_if_published=finish_if_published,
+                validate_revision=validate_revision,
             ):
                 return
+            remote_sha = _remote_advisory_tip(repo_root, source_branch, stderr_path)
             msg = (
-                f"could not claim branch {source_branch} and no merge request "
-                "is in progress"
+                f"could not claim branch {source_branch} "
+                f"(remote tip: {remote_sha or 'absent'}) "
+                "and no merge request is in progress. Check for another advisory run. "
+                "If its owner has stopped, verify the tip and remove the unused branch "
+                "before retrying."
             )
             err = RuntimeError(msg)
             raise tekton.CheckStepError("claiming the advisory source branch", err) from err
         claim_holder["branch"] = source_branch
-        if _sync_main_and_finish_if_published(
-            repo_root=repo_root,
-            work_dir=work_dir,
-            decoded=decoded,
-            advisory_base=advisory_base,
-            content_list_path=content_list_path,
-            content_type=params["content_type"],
-            git_repo=credentials.git_repo,
-            url_prefix=url_prefix,
-            stderr_path=stderr_path,
-            result_paths=result_paths,
-            skip_if_main_sha=checked_main_sha,
-        ):
-            _release_claimed_work(
-                gitlab_client,
-                credentials,
-                claim_holder["branch"],
-            )
-            claim_holder["branch"] = None
+        if finish_if_published(skip_if_main_sha=checked_main_sha):
             return
         # Reserve only after idempotency check — avoids consuming Errata ids on no-ops.
         live_num = _resolve_live_id_number(
@@ -1471,7 +1504,6 @@ def run_create_advisory(
             repo_root=repo_root,
             advisory_base=advisory_base,
             merged=merged,
-            decoded=decoded,
             year=year,
             advisory_number_segment=advisory_number_segment,
             portal_advisory_id=portal_advisory_id,
@@ -1486,7 +1518,6 @@ def run_create_advisory(
             claim_commit_sha=claim_commit_sha,
             claim_holder=claim_holder,
         )
-        claim_holder["branch"] = None
         logger.info("create advisory workflow completed successfully")
     finally:
         if gitlab_client is not None and claim_holder.get("branch"):

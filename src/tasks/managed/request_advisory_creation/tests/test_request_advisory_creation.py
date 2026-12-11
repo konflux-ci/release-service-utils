@@ -449,15 +449,32 @@ def test_create_internal_request_wraps_wait_error(tmp_path: Path) -> None:
         )
 
 
-def test_write_task_results_raises_on_failure(tmp_path: Path) -> None:
-    """Fail the step when InternalRequest results are not Success."""
+@pytest.mark.parametrize(
+    ("results", "expected_detail"),
+    [
+        (
+            {
+                "result": "Failed while pushing https://oauth2:test-secret@gitlab.example\n"
+                "The requested URL returned error: 502",
+            },
+            "The requested URL returned error: 502",
+        ),
+        ({}, "InternalRequest returned no result"),
+    ],
+)
+def test_write_task_results_raises_on_failure(
+    tmp_path: Path, results: dict[str, str], expected_detail: str
+) -> None:
+    """Surface the cause without exposing credentials or retaining stale URLs."""
     params = _task_params(tmp_path)
     params.advisory_internal_url_result.write_text("stale-internal", encoding="utf-8")
-    with pytest.raises(RuntimeError, match="advisory creation failed"):
+    with pytest.raises(RuntimeError, match="advisory creation failed") as exc_info:
         request_advisory_creation.request_advisory_creation._write_task_results(
             params,
-            {"result": "Failed", "message": "boom"},
+            results,
         )
+    assert expected_detail in str(exc_info.value)
+    assert "test-secret" not in str(exc_info.value)
     assert params.advisory_url_result.read_text(encoding="utf-8") == ""
     assert params.advisory_internal_url_result.read_text(encoding="utf-8") == ""
 

@@ -15,8 +15,19 @@ from release_service_utils.helpers import retry
 from release_service_utils.helpers.redact import redact_secrets
 
 logger = logging.getLogger(__name__)
-_TRANSIENT_FETCH_HTTP_ERROR = re.compile(r"\bHTTP\s+(?:429|5\d\d)\b", re.IGNORECASE)
+_TRANSIENT_GIT_HTTP_ERROR = re.compile(
+    r"(?:\bHTTP\s+|\breturned error:\s*)(?:429|5\d\d)\b", re.IGNORECASE
+)
 _FETCH_MAX_ATTEMPTS = 3
+
+
+def is_transient_git_error(exc: BaseException) -> bool:
+    """Return whether a Git timeout or HTTP response may succeed on retry."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return True
+    return isinstance(exc, subprocess.CalledProcessError) and bool(
+        _TRANSIENT_GIT_HTTP_ERROR.search(exc.stderr or "")
+    )
 
 
 def repository_workdir_name(repository_url: str) -> str:
@@ -48,6 +59,7 @@ def _run_git_cmd(
     stderr_path: Path | None = None,
     check: bool = True,
     stdout: int | IO[Any] | None = subprocess.PIPE,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a git CLI command.
 
@@ -56,15 +68,26 @@ def _run_git_cmd(
     credential-bearing clone URLs are never logged verbatim.
     """
     argv = [str(x) for x in cmd]
-    result = subprocess.run(
-        argv,
-        cwd=cwd,
-        env=os.environ,
-        stdout=stdout,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            argv,
+            cwd=cwd,
+            env=os.environ,
+            stdout=stdout,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stderr = exc.stderr or ""
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", errors="replace")
+        try:
+            _append_cmd_stderr(stderr_path, f"{stderr}\n{exc}")
+        except OSError:
+            logger.warning("could not write Git timeout diagnostics")
+        raise
     if result.returncode != 0:
         if stderr_path is not None:
             if result.stderr.strip():
@@ -164,6 +187,7 @@ def fetch(
     remote: str,
     *refs: str,
     stderr_path: Path | None = None,
+    timeout: float | None = None,
 ) -> None:
     """Fetch *refs* from *remote*."""
     for ref in refs:
@@ -171,17 +195,19 @@ def fetch(
             ["git", "fetch", remote, ref],
             cwd=repo_dir,
             stderr_path=stderr_path,
+            timeout=timeout,
         )
 
 
-def remote_branch_exists(
+def remote_branch_sha(
     repo_dir: Path,
     branch: str,
     *,
     remote: str = "origin",
     stderr_path: Path | None = None,
-) -> bool:
-    """Return True when *remote* has an exact head named *branch*.
+    timeout: float | None = None,
+) -> str | None:
+    """Read the SHA of the exact remote branch without fetching its history.
 
     ``git ls-remote`` patterns can match slash-qualified names such as
     ``other/<branch>``. Only ``refs/heads/<branch>`` counts as a hit.
@@ -191,12 +217,30 @@ def remote_branch_exists(
         ["git", "ls-remote", "--heads", remote, expected_ref],
         cwd=repo_dir,
         stderr_path=stderr_path,
+        timeout=timeout,
     )
     for line in (result.stdout or "").splitlines():
         parts = line.split()
         if len(parts) >= 2 and parts[1] == expected_ref:
-            return True
-    return False
+            return parts[0]
+    return None
+
+
+def remote_branch_exists(
+    repo_dir: Path,
+    branch: str,
+    *,
+    remote: str = "origin",
+    stderr_path: Path | None = None,
+    timeout: float | None = None,
+) -> bool:
+    """Return True when *remote* has an exact head named *branch*."""
+    return (
+        remote_branch_sha(
+            repo_dir, branch, remote=remote, stderr_path=stderr_path, timeout=timeout
+        )
+        is not None
+    )
 
 
 def rev_parse(
@@ -246,35 +290,6 @@ def is_ancestor(
         output=result.stdout,
         stderr=result.stderr,
     )
-
-
-def remote_branch_sha(
-    repo_dir: Path,
-    branch: str,
-    *,
-    remote: str = "origin",
-    stderr_path: Path | None = None,
-) -> str | None:
-    """Return the commit SHA for *remote*/*branch*, or None when it is missing."""
-    if not remote_branch_exists(
-        repo_dir,
-        branch,
-        remote=remote,
-        stderr_path=stderr_path,
-    ):
-        return None
-    remote_tracking_ref = f"refs/remotes/{remote}/{branch}"
-    _run_git_cmd(
-        [
-            "git",
-            "fetch",
-            remote,
-            f"refs/heads/{branch}:{remote_tracking_ref}",
-        ],
-        cwd=repo_dir,
-        stderr_path=stderr_path,
-    )
-    return rev_parse(repo_dir, remote_tracking_ref, stderr_path=stderr_path)
 
 
 def _local_branch_exists(
@@ -350,9 +365,7 @@ def sync_to_origin_main(
             fetch(repo_dir, remote, base_branch, stderr_path=stderr_path)
             break
         except subprocess.CalledProcessError as exc:
-            if attempt == _FETCH_MAX_ATTEMPTS or not _TRANSIENT_FETCH_HTTP_ERROR.search(
-                exc.stderr or ""
-            ):
+            if attempt == _FETCH_MAX_ATTEMPTS or not is_transient_git_error(exc):
                 raise
             logger.warning(
                 "retrying git fetch %s %s after a transient HTTP error (%d/%d)",
@@ -604,6 +617,7 @@ def push_new_branch(
     *,
     remote: str = "origin",
     stderr_path: Path | None = None,
+    timeout: float | None = None,
 ) -> None:
     """Create *branch* on *remote* using a create-only ref update.
 
@@ -611,17 +625,28 @@ def push_new_branch(
     points at the same commit as the local checkout.
     """
     ref_name = f"refs/heads/{branch}"
-    _run_git_cmd(
+    result = _run_git_cmd(
         [
             "git",
             "push",
+            "--porcelain",
             f"--force-with-lease={ref_name}:",
             remote,
-            f"HEAD:refs/heads/{branch}",
+            f"HEAD:{ref_name}",
         ],
         cwd=repo_dir,
         stderr_path=stderr_path,
+        timeout=timeout,
     )
+    # Git exits successfully without checking the lease when the tip is unchanged.
+    created_ref = f"*\tHEAD:{ref_name}\t"
+    if not any(line.startswith(created_ref) for line in result.stdout.splitlines()):
+        raise subprocess.CalledProcessError(
+            1,
+            result.args,
+            output=result.stdout,
+            stderr=f"Git did not report creating {ref_name}",
+        )
 
 
 def push(
@@ -634,6 +659,7 @@ def push(
     retries: int = 0,
     rebase_branch: str | None = None,
     stderr_path: Path | None = None,
+    timeout: float | None = None,
 ) -> None:
     """Push to *remote* via the git CLI.
 
@@ -641,6 +667,7 @@ def push(
     With *set_upstream* true, pass `-u` so Git remembers this as the branch's
     upstream. With *rebase_branch* set and *retries* > 0, run `pull --rebase`
     after each rejected push and retry with exponential backoff.
+    When set, *timeout* limits each network command in seconds.
     """
     if retries > 0 and rebase_branch is None:
         msg = "rebase_branch is required when retries > 0"
@@ -650,6 +677,7 @@ def push(
             _push_argv(remote, branch, force=force, set_upstream=set_upstream),
             cwd=repo_dir,
             stderr_path=stderr_path,
+            timeout=timeout,
         )
         return
 
@@ -671,6 +699,7 @@ def push(
                 _push_argv(remote, branch, force=force, set_upstream=set_upstream),
                 cwd=repo_dir,
                 stderr_path=stderr_path,
+                timeout=timeout,
             )
         except subprocess.CalledProcessError as push_error:
             if current_attempt >= max_attempts:
@@ -679,6 +708,7 @@ def push(
                 ["git", "pull", "--rebase", remote, rebase_ref],
                 cwd=repo_dir,
                 stderr_path=stderr_path,
+                timeout=timeout,
             )
             raise RuntimeError("git push rejected") from push_error
 
@@ -694,6 +724,49 @@ def push(
         if isinstance(cause, subprocess.CalledProcessError):
             raise cause from retry_error
         raise
+
+
+def single_added_regular_file(
+    repo_dir: Path,
+    base: str,
+    head: str,
+    *,
+    stderr_path: Path | None = None,
+    fetch_timeout: float | None = None,
+) -> str | None:
+    """Return the single added regular file, or None for an empty diff."""
+    merge_base = _run_git_cmd(["git", "merge-base", base, head], cwd=repo_dir, check=False)
+    if merge_base.returncode == 1 and rev_parse(repo_dir, "--is-shallow-repository") == "true":
+        # A depth-one clone can hide the common ancestor when main has advanced.
+        _run_git_cmd(
+            ["git", "fetch", "--unshallow", "origin"],
+            cwd=repo_dir,
+            stderr_path=stderr_path,
+            timeout=fetch_timeout,
+        )
+    result = _run_git_cmd(
+        [
+            "git",
+            "diff",
+            "--raw",
+            "--no-renames",
+            "--no-relative",
+            "--ignore-submodules=none",
+            "-z",
+            f"{base}...{head}",
+            "--",
+        ],
+        cwd=repo_dir,
+        stderr_path=stderr_path,
+    )
+    if not result.stdout:
+        return None
+    fields = result.stdout.split("\0")
+    if len(fields) != 3 or not re.fullmatch(
+        r":000000 100644 [0-9a-f]+ [0-9a-f]+ A", fields[0]
+    ):
+        raise ValueError("expected exactly one new regular file")
+    return fields[1]
 
 
 def diff_files(
