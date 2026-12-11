@@ -248,6 +248,116 @@ def test_snapshot_from_params(tmp_path: Path) -> None:
     snap = task.update_infra_deployments._snapshot_from_params(params)
     assert snap.revision == "rev123"
     assert snap.origin_repo == "https://github.com/org/my-app"
+    assert snap.component_count == 1
+
+
+def test_pr_branch_defaults_to_origin_repo() -> None:
+    """Keep the repository-derived branch when the data flag is absent."""
+    snap = task.SnapshotContext(
+        "rev", "https://github.com/org/my-images", "img", "my-images-foo"
+    )
+    assert task.update_infra_deployments._pr_branch(snap, {}) == "my-images"
+
+
+def test_pr_branch_scopes_to_component_when_enabled() -> None:
+    """Append the full component name when per-component branches are enabled."""
+    snap = task.SnapshotContext(
+        "rev", "https://github.com/org/my-images", "img", "my-images-foo"
+    )
+    assert (
+        task.update_infra_deployments._pr_branch(snap, {"perComponentPRBranches": True})
+        == "release-components/my-images/my-images-foo"
+    )
+
+
+def test_pr_branch_distinguishes_prefixed_components() -> None:
+    """Keep prefixed and unprefixed components on separate branches."""
+    data = {"perComponentPRBranches": True}
+    repo = "https://github.com/org/images"
+    plain = task.SnapshotContext("rev", repo, "img", "exporter")
+    prefixed = task.SnapshotContext("rev", repo, "img", "images-exporter")
+    branches = {
+        task.update_infra_deployments._pr_branch(plain, data),
+        task.update_infra_deployments._pr_branch(prefixed, data),
+    }
+    assert branches == {
+        "release-components/images/exporter",
+        "release-components/images/images-exporter",
+    }
+
+
+def test_pr_branch_does_not_collide_with_other_repo_default() -> None:
+    """Keep component branches distinct from another repo's default branch."""
+    data = {"perComponentPRBranches": True}
+    opted_in = task.SnapshotContext("rev", "https://github.com/org/images", "img", "exporter")
+    other_repo = task.SnapshotContext(
+        "rev", "https://github.com/org/images-exporter", "img", ""
+    )
+    assert (
+        task.update_infra_deployments._pr_branch(opted_in, data)
+        == "release-components/images/exporter"
+    )
+    assert task.update_infra_deployments._pr_branch(other_repo, data) == "images-exporter"
+
+
+def test_pr_branch_requires_single_component_snapshot() -> None:
+    """Reject the flag when the snapshot holds several components."""
+    snap = task.SnapshotContext(
+        "rev", "https://github.com/org/images", "img", "images-exporter", 3
+    )
+    with pytest.raises(ValueError, match="single-component snapshot"):
+        task.update_infra_deployments._pr_branch(snap, {"perComponentPRBranches": True})
+
+
+def test_pr_branch_falls_back_without_component_name() -> None:
+    """Ignore the flag when the snapshot does not carry a component name."""
+    snap = task.SnapshotContext("rev", "https://github.com/org/my-images", "img")
+    assert (
+        task.update_infra_deployments._pr_branch(snap, {"perComponentPRBranches": True})
+        == "my-images"
+    )
+
+
+def test_create_or_update_pr_uses_component_branch(tmp_path: Path) -> None:
+    """Push and open the PR on the component-scoped branch when enabled."""
+    params = _task_params(tmp_path, tmp_path)
+    session = github.GitHubAppSession(api_url="https://api.github.com", token="t")
+    with (
+        mock.patch(
+            f"{TASK}.update_infra_deployments.github.open_session",
+            return_value=session,
+        ),
+        mock.patch(f"{TASK}.update_infra_deployments.github.force_push_updated_files") as push,
+        mock.patch(
+            f"{TASK}.update_infra_deployments.github.create_pull_request",
+            return_value={"url": "https://api.github.com/pull/1", "body": "b"},
+        ) as create,
+        mock.patch(
+            f"{TASK}.update_infra_deployments._build_pr_description",
+            return_value="body",
+        ),
+        mock.patch(f"{TASK}.update_infra_deployments.github.update_pull_request_body"),
+    ):
+        task.update_infra_deployments._create_or_update_pr(
+            params,
+            {"perComponentPRBranches": True},
+            target_repo="org/infra",
+            clone_dir=tmp_path,
+            apply_result=task.ApplyResult(
+                snap=task.SnapshotContext(
+                    "rev", "https://github.com/org/my-images", "img", "my-images-foo"
+                ),
+                old_revision="",
+                changed_paths=["a.yaml"],
+            ),
+        )
+    assert push.call_args.kwargs["branch"] == "release-components/my-images/my-images-foo"
+    assert (
+        create.call_args.kwargs["head_branch"] == "release-components/my-images/my-images-foo"
+    )
+    assert (
+        create.call_args.kwargs["title"] == "release-components/my-images/my-images-foo update"
+    )
 
 
 def test_create_or_update_pr_no_changed_paths() -> None:

@@ -27,11 +27,11 @@ def component_file_sources(component: dict[str, Any]) -> list[str]:
     return sources
 
 
-def first_component(snapshot_path: Path) -> dict[str, str]:
+def first_component(snapshot_path: Path) -> dict[str, Any]:
     """Return fields from the first snapshot `components` entry.
 
-    Keys: `revision`, `origin_repo` (`source.git.url` without `.git`),
-    and `container_image`.
+    Keys: `name`, `revision`, `origin_repo` (`source.git.url` without `.git`),
+    `container_image`, and `component_count` for the whole snapshot.
     """
     snapshot = file.load_json_dict(snapshot_path)
     components = snapshot.get("components")
@@ -54,9 +54,11 @@ def first_component(snapshot_path: Path) -> dict[str, str]:
     origin_repo = str(git_info.get("url", "")).strip().removesuffix(".git")
     container_image = str(first.get("containerImage", "")).strip()
     return {
+        "name": str(first.get("name", "")).strip(),
         "revision": revision,
         "origin_repo": origin_repo,
         "container_image": container_image,
+        "component_count": len(components),
     }
 
 
