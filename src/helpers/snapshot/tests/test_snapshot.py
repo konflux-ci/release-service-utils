@@ -64,10 +64,11 @@ def test_first_component_invalid_git(tmp_path: Path) -> None:
 
 
 def test_first_component(tmp_path: Path) -> None:
-    """Return revision, origin repo URL, and container image from the first component."""
+    """Return the component name, revision, origin repo URL, and image."""
     snap = {
         "components": [
             {
+                "name": "my-component",
                 "containerImage": "quay.io/org/img@sha256:abc",
                 "source": {
                     "git": {
@@ -81,9 +82,11 @@ def test_first_component(tmp_path: Path) -> None:
     path = tmp_path / "snapshot.json"
     path.write_text(json.dumps(snap), encoding="utf-8")
     out = snapshot.first_component(path)
+    assert out["name"] == "my-component"
     assert out["revision"] == "deadbeef" * 5
     assert out["origin_repo"] == "https://github.com/org/repo"
     assert "quay.io" in out["container_image"]
+    assert out["component_count"] == 1
 
 
 def test_default_push_source_container_defaults_true() -> None:
