@@ -74,6 +74,7 @@ class RunConfig:
     process_helm_charts: bool
     data_dir: Path
     snapshot_dir: Path
+    is_fbc: bool = False
     retry_safety_recorder: retry_safety.RetrySafetyRecorder = field(
         default_factory=retry_safety.RetrySafetyRecorder.disabled
     )
@@ -91,7 +92,6 @@ class ComponentContext:
 
 
 _GZIP_MEDIA_RE = re.compile(r"\.gzip$|\+gzip$")
-_FBC_INDEX_RE = re.compile(r"/(preview-operator-index|redhat-operator-index)$")
 
 
 def _write_auth_file(reference: str, auth_path: Path) -> None:
@@ -205,7 +205,9 @@ def _process_repository(
     tags_list = repo_obj.get("tags", [])
     tags_str = " ".join(tags_list)
 
-    if _FBC_INDEX_RE.search(repo_url) and tags_list:
+    # FBC index digests may differ between source and target registries
+    # after publish-index-image, so inspect by tag instead.
+    if config.is_fbc and tags_list:
         pullspec = f"{repo_url}:{tags_list[0]}"
     else:
         pullspec = f"{repo_url}@{component.digest}"
@@ -445,6 +447,9 @@ def run(
     raw_include = pyxis_data.get("includeLayers", False)
     include_layers = raw_include is True or str(raw_include).lower() == "true"
     append_tags = str(pyxis_data.get("appendTags", False)).lower()
+    # Mirror ``jq -e '.fbc'``: only a missing key, null, or false is non-FBC.
+    fbc = data.get("fbc")
+    is_fbc = fbc is not None and fbc is not False
 
     config = RunConfig(
         pyxis_url=pyxis_url,
@@ -457,6 +462,7 @@ def run(
         process_helm_charts=process_helm_charts,
         data_dir=data_dir,
         snapshot_dir=snapshot_dir,
+        is_fbc=is_fbc,
         retry_safety_recorder=retry_safety.RetrySafetyRecorder.from_env(),
     )
 
