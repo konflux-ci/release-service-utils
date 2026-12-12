@@ -3,15 +3,18 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from release_service_utils.helpers import advisory_data
 from release_service_utils.helpers import internal_request
 from release_service_utils.helpers import tekton
 from release_service_utils.helpers.logger import logger
 
 PROG = "request_advisory_oci_artifact.py"
 _PIPELINE = "create-advisory-oci-artifact"
+_SUPPORTED_ADVISORY_ENVIRONMENTS = frozenset({"stage", "staging", "e2e", "production"})
 
 
 @dataclass(frozen=True)
@@ -19,11 +22,21 @@ class TaskParams:
     """Hold Tekton parameters and the advisory OCI artifact result path."""
 
     advisory_url: str
+    advisory_environment: str
     request_timeout: str
     pipeline_run_uid: str
     task_git_url: str
     task_git_revision: str
     advisory_oci_artifact_result: Path
+
+
+def _advisory_secret_name(environment: str) -> str:
+    """Return the advisory secret for a supported environment."""
+    if environment not in _SUPPORTED_ADVISORY_ENVIRONMENTS:
+        supported = ", ".join(sorted(_SUPPORTED_ADVISORY_ENVIRONMENTS))
+        msg = f"Unsupported advisory environment '{environment}'. Expected one of: {supported}"
+        raise ValueError(msg)
+    return advisory_data.advisory_secret_name(environment)
 
 
 def run_request_advisory_oci_artifact(params: TaskParams) -> None:
@@ -32,7 +45,7 @@ def run_request_advisory_oci_artifact(params: TaskParams) -> None:
         _PIPELINE,
         params={
             "advisory_url": params.advisory_url,
-            "advisory_secret_name": "create-advisory-stage-secret",
+            "advisory_secret_name": _advisory_secret_name(params.advisory_environment),
             "taskGitUrl": params.task_git_url,
             "taskGitRevision": params.task_git_revision,
         },
@@ -68,8 +81,10 @@ def _params_from_env() -> TaskParams:
     if int(request_timeout) <= 0:
         msg = "PARAM_REQUEST_TIMEOUT must be a positive integer"
         raise ValueError(msg)
+    advisory_environment = os.environ.get("PARAM_ADVISORY_ENVIRONMENT", "staging").strip()
     return TaskParams(
         advisory_url=tekton.require_env("PARAM_ADVISORY_URL"),
+        advisory_environment=advisory_environment or "staging",
         request_timeout=request_timeout,
         pipeline_run_uid=tekton.require_env("PARAM_PIPELINE_RUN_UID"),
         task_git_url=tekton.require_env("PARAM_TASK_GIT_URL"),
