@@ -10,8 +10,9 @@ import json
 import logging
 import os
 import subprocess
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -554,24 +555,6 @@ def test_advisory_source_branch_is_stable(tmp_path: Path) -> None:
     assert len(branch.split("-")[-1]) == 12
 
 
-@pytest.mark.parametrize(
-    "path", ["data/advisories/t/2025/0001/advisory.yaml", "data/t/2025/0001.yaml"]
-)
-def test_advisory_yaml_path_from_merge_request(path: str) -> None:
-    """Extract the advisory YAML path from MR file changes."""
-    merge_request = mock.Mock()
-    merge_request.changes.return_value = {
-        "changes": [
-            {"new_path": "schema/advisory.yaml"},
-            {"new_path": path},
-        ]
-    }
-    actual = create_advisory.create_advisory._advisory_yaml_path_from_merge_request(
-        merge_request
-    )
-    assert actual == path
-
-
 def test_commit_and_merge_new_advisory(
     tmp_path: Path, creds: gitlab.GitLabCredentials
 ) -> None:
@@ -585,6 +568,7 @@ def test_commit_and_merge_new_advisory(
     }
     with (
         mock.patch(f"{TASK}.create_advisory.git.checkout") as checkout,
+        mock.patch(f"{TASK}.create_advisory.git.rev_parse", return_value="localsha"),
         mock.patch(f"{TASK}.create_advisory.git.index_add_commit") as index_commit,
         mock.patch(f"{TASK}.create_advisory.git.push") as push,
         mock.patch(f"{TASK}.create_advisory.gitlab.get_or_create_merge_request") as get_mr,
@@ -606,8 +590,6 @@ def test_commit_and_merge_new_advisory(
             "task-run-1",
             "https://access.redhat.com/errata",
             results,
-            advisory_type="RHSA",
-            advisory_name="2025:0001",
             claim_holder=claim_holder,
             stderr_path=tmp_path / "e.log",
             deadline=time.monotonic() + 100,
@@ -624,8 +606,7 @@ def test_commit_and_merge_new_advisory(
     finish.assert_called_once()
     assert claim_holder["branch"] is None
     assert finish.call_args.kwargs["yaml_repo_path"] == "data/2025/0001/advisory.yaml"
-    assert finish.call_args.kwargs["advisory_type"] == "RHSA"
-    assert finish.call_args.kwargs["advisory_name"] == "2025:0001"
+    assert finish.call_args.kwargs["expected_sha"] == "localsha"
     assert out == "data/2025/0001/advisory.yaml"
 
 
@@ -660,7 +641,6 @@ def test_create_new_advisory(
                 repo_root=repo,
                 advisory_base=base,
                 merged={"type": "RHSA", "content": {"images": []}},
-                decoded={"type": "RHSA"},
                 year="2025",
                 advisory_number_segment="0042",
                 portal_advisory_id="2025:0042",
@@ -677,8 +657,6 @@ def test_create_new_advisory(
                 },
                 deadline=time.monotonic() + 100,
             )
-    assert commit_merge.call_args.kwargs["advisory_type"] == "RHSA"
-    assert commit_merge.call_args.kwargs["advisory_name"] == "2025:0042"
 
     expected = base / ("2025/0042/advisory.yaml" if legacy else "2025/0042.yaml")
     assert expected.is_file()
@@ -719,6 +697,7 @@ def test_create_new_advisory_stage_portal_url(
             return_value=yaml_repo_path,
         ),
         mock.patch(f"{TASK}.create_advisory.git.checkout"),
+        mock.patch(f"{TASK}.create_advisory.git.rev_parse", return_value="localsha"),
         mock.patch(f"{TASK}.create_advisory.git.index_add_commit"),
         mock.patch(f"{TASK}.create_advisory.git.push"),
         mock.patch(
@@ -734,7 +713,6 @@ def test_create_new_advisory_stage_portal_url(
             repo_root=repo,
             advisory_base=base,
             merged={"type": "RHSA", "content": {"images": []}},
-            decoded={"type": "RHSA"},
             year="2025",
             advisory_number_segment="0042",
             portal_advisory_id="2025:0042",
@@ -782,6 +760,7 @@ def test_create_new_advisory_custom_live_id_portal_url(
             return_value=yaml_repo_path,
         ),
         mock.patch(f"{TASK}.create_advisory.git.checkout"),
+        mock.patch(f"{TASK}.create_advisory.git.rev_parse", return_value="localsha"),
         mock.patch(f"{TASK}.create_advisory.git.index_add_commit"),
         mock.patch(f"{TASK}.create_advisory.git.push"),
         mock.patch(
@@ -797,7 +776,6 @@ def test_create_new_advisory_custom_live_id_portal_url(
             repo_root=repo,
             advisory_base=base,
             merged={"type": "RHSA", "content": {"images": []}},
-            decoded={"type": "RHSA", "live_id": 999},
             year="2025",
             advisory_number_segment="0999",
             portal_advisory_id="2025:0999",
@@ -839,14 +817,11 @@ def test_try_finish_via_existing_merge_request_false(tmp_path: Path) -> None:
         ) as sync_finish,
     ):
         finished = create_advisory.create_advisory._try_finish_via_existing_merge_request(
+            finish_if_published=sync_finish,
+            validate_revision=mock.Mock(),
             gitlab_client=mock.Mock(),
             credentials=mock.Mock(git_repo="https://gitlab.example.com/g/r.git"),
             repo_root=repo,
-            work_dir=work,
-            decoded={"content": {"images": [{"x": 1}]}},
-            advisory_base=repo / "data" / "advisories" / "t",
-            content_list_path=".content.images",
-            content_type="image",
             source_branch="konflux-advisory-t-abc",
             component_group="g",
             internal_request_pr_name="pr",
@@ -1582,47 +1557,18 @@ def test_render_schema_failure_wrong_type_and_severity(tmp_path: Path) -> None:
     assert "wrongType" in log_text or "type" in log_text
 
 
-def test_write_success_from_published_yaml_reads_synced_main(tmp_path: Path) -> None:
-    """Load advisory metadata from the updated worktree after syncing main."""
-    repo = tmp_path / "repo"
-    yaml_path = repo / "data" / "advisories" / "t" / "2025" / "0042" / "advisory.yaml"
-    yaml_path.parent.mkdir(parents=True)
-    yaml_path.write_text(
-        "metadata:\n  name: '2025:0042'\nspec:\n  type: RHSA\n",
-        encoding="utf-8",
-    )
-    results = {
-        "result": tmp_path / "r",
-        "advisory_url": tmp_path / "u",
-        "advisory_internal_url": tmp_path / "i",
-    }
-    with mock.patch(f"{TASK}.create_advisory.git.sync_to_origin_main") as sync_main:
-        create_advisory.create_advisory._write_success_from_published_yaml(
-            repo,
-            "data/advisories/t/2025/0042/advisory.yaml",
-            "https://gitlab.example.com/g/r.git",
-            "https://access.stage.redhat.com/errata",
-            results,
-            stderr_path=tmp_path / "e.log",
-        )
-    sync_main.assert_called_once()
-    assert results["advisory_url"].read_text(encoding="utf-8") == (
-        "https://access.stage.redhat.com/errata/RHSA-2025:0042"
-    )
-
-
 @pytest.mark.parametrize("has_approved", [False, True])
 def test_approve_advisory_merge_request(has_approved: bool) -> None:
     """Approve the refreshed SHA once within the remaining task budget."""
-    merge_request = mock.Mock(state="opened", sha="old-sha")
-    current_merge_request = merge_request.manager.get.return_value
+    merge_request = _pinned_merge_request("feat", "a" * 40)
+    current_merge_request = _pinned_merge_request("feat", "a" * 40)
+    merge_request.manager.get.return_value = current_merge_request
     current_merge_request.state = "opened"
-    current_merge_request.sha = "current-sha"
     current_merge_request.approvals.get.return_value.user_has_approved = has_approved
 
     with mock.patch(f"{TASK}.create_advisory.time.monotonic", return_value=50):
         create_advisory.create_advisory._approve_advisory_merge_request(
-            merge_request, deadline=70
+            merge_request, expected_sha="a" * 40, source_branch="feat", deadline=70
         )
 
     merge_request.manager.get.assert_called_once_with(
@@ -1633,7 +1579,7 @@ def test_approve_advisory_merge_request(has_approved: bool) -> None:
         current_merge_request.approve.assert_not_called()
     else:
         current_merge_request.approve.assert_called_once_with(
-            sha="current-sha", timeout=20, max_retries=0
+            sha="a" * 40, timeout=20, max_retries=0
         )
 
 
@@ -1641,11 +1587,15 @@ def test_approve_advisory_merge_request(has_approved: bool) -> None:
 def test_approve_advisory_merge_request_skips_merged(is_already_merged: bool) -> None:
     """Skip approval when the MR has already merged, including during a refresh."""
     merge_request = mock.Mock(state="merged" if is_already_merged else "opened")
-    current_merge_request = merge_request.manager.get.return_value
+    current_merge_request = _pinned_merge_request("feat", "a" * 40)
+    merge_request.manager.get.return_value = current_merge_request
     current_merge_request.state = "merged"
 
     create_advisory.create_advisory._approve_advisory_merge_request(
-        merge_request, deadline=time.monotonic() + 100
+        merge_request,
+        expected_sha="a" * 40,
+        source_branch="feat",
+        deadline=time.monotonic() + 100,
     )
 
     current_merge_request.approvals.get.assert_not_called()
@@ -1654,37 +1604,23 @@ def test_approve_advisory_merge_request_skips_merged(is_already_merged: bool) ->
         merge_request.manager.get.assert_not_called()
 
 
-def test_approve_advisory_merge_request_rejects_missing_sha() -> None:
-    """Never submit an approval without binding it to a commit."""
-    merge_request = mock.Mock(state="opened")
-    current_merge_request = merge_request.manager.get.return_value
-    current_merge_request.state = "opened"
-    current_merge_request.sha = None
-    current_merge_request.approvals.get.return_value.user_has_approved = False
-
-    with pytest.raises(tekton.CheckStepError, match="approving the advisory") as caught:
-        create_advisory.create_advisory._approve_advisory_merge_request(
-            merge_request, deadline=time.monotonic() + 100
-        )
-    assert isinstance(caught.value.__cause__, ValueError)
-    assert "no HEAD SHA" in str(caught.value.__cause__)
-    current_merge_request.approve.assert_not_called()
-
-
 @pytest.mark.parametrize("response_code", [401, 403, 422])
 def test_approve_advisory_merge_request_reports_failure(response_code: int) -> None:
     """Surface permanent approval failures without retrying."""
     merge_request = mock.Mock(state="opened")
-    current_merge_request = merge_request.manager.get.return_value
+    current_merge_request = _pinned_merge_request("feat", "a" * 40)
+    merge_request.manager.get.return_value = current_merge_request
     current_merge_request.state = "opened"
-    current_merge_request.sha = "current-sha"
     current_merge_request.approvals.get.return_value.user_has_approved = False
     error = GitlabError("approval rejected", response_code=response_code)
     current_merge_request.approve.side_effect = error
 
     with pytest.raises(tekton.CheckStepError, match="approving the advisory") as caught:
         create_advisory.create_advisory._approve_advisory_merge_request(
-            merge_request, deadline=time.monotonic() + 100
+            merge_request,
+            expected_sha="a" * 40,
+            source_branch="feat",
+            deadline=time.monotonic() + 100,
         )
     assert caught.value.__cause__ is error
     current_merge_request.approve.assert_called_once()
@@ -1702,7 +1638,7 @@ def test_approve_advisory_merge_request_reports_failure(response_code: int) -> N
 def test_approve_advisory_merge_request_retries(failure_stage: str, error: Exception) -> None:
     """Retry lookups and submissions by refreshing the MR within the same budget."""
     merge_request = mock.Mock(state="opened")
-    current_merge_request = mock.Mock(state="opened", sha="current-sha")
+    current_merge_request = _pinned_merge_request("feat", "a" * 40)
     current_merge_request.approvals.get.return_value.user_has_approved = False
     merge_request.manager.get.return_value = current_merge_request
     if failure_stage == "refresh":
@@ -1717,37 +1653,40 @@ def test_approve_advisory_merge_request_retries(failure_stage: str, error: Excep
 
     with mock.patch(f"{TASK}.create_advisory.time.sleep") as sleep:
         create_advisory.create_advisory._approve_advisory_merge_request(
-            merge_request, deadline=time.monotonic() + 100
+            merge_request,
+            expected_sha="a" * 40,
+            source_branch="feat",
+            deadline=time.monotonic() + 100,
         )
     assert merge_request.manager.get.call_count == 2
     sleep.assert_called_once_with(10)
-    assert current_merge_request.approve.call_args.kwargs["sha"] == "current-sha"
+    assert current_merge_request.approve.call_args.kwargs["sha"] == "a" * 40
 
 
-def test_approve_advisory_merge_request_refreshes_changed_sha() -> None:
-    """Approve the new revision after GitLab rejects an outdated SHA."""
-    merge_request = mock.Mock(state="opened")
-    original_request = mock.Mock(state="opened", sha="old-sha")
-    updated_request = mock.Mock(state="opened", sha="new-sha")
-    for request in (original_request, updated_request):
-        request.approvals.get.return_value.user_has_approved = False
-    original_request.approve.side_effect = GitlabError("SHA changed", response_code=409)
-    merge_request.manager.get.side_effect = [original_request, updated_request]
-
+def test_approval_revalidates_after_conflict() -> None:
+    """A conflict may be retried only against the originally validated SHA."""
+    merge_request = _pinned_merge_request("feat", "a" * 40)
+    merge_request.manager.get.return_value = merge_request
+    merge_request.approvals.get.return_value.user_has_approved = False
+    merge_request.approve.side_effect = [GitlabError("conflict", response_code=409), None]
     with mock.patch(f"{TASK}.create_advisory.time.sleep"):
         create_advisory.create_advisory._approve_advisory_merge_request(
-            merge_request, deadline=time.monotonic() + 100
+            merge_request,
+            expected_sha="a" * 40,
+            source_branch="feat",
+            deadline=time.monotonic() + 100,
         )
-    assert original_request.approve.call_args.kwargs["sha"] == "old-sha"
-    assert updated_request.approve.call_args.kwargs["sha"] == "new-sha"
+    assert [call.kwargs["sha"] for call in merge_request.approve.call_args_list] == [
+        "a" * 40
+    ] * 2
 
 
 def test_approve_advisory_merge_request_recovers_lost_response() -> None:
     """Do not submit a duplicate approval after the first response is lost."""
     merge_request = mock.Mock(state="opened")
-    current_merge_request = merge_request.manager.get.return_value
+    current_merge_request = _pinned_merge_request("feat", "a" * 40)
+    merge_request.manager.get.return_value = current_merge_request
     current_merge_request.state = "opened"
-    current_merge_request.sha = "current-sha"
     current_merge_request.approvals.get.side_effect = [
         mock.Mock(user_has_approved=False),
         mock.Mock(user_has_approved=True),
@@ -1756,7 +1695,10 @@ def test_approve_advisory_merge_request_recovers_lost_response() -> None:
 
     with mock.patch(f"{TASK}.create_advisory.time.sleep"):
         create_advisory.create_advisory._approve_advisory_merge_request(
-            merge_request, deadline=time.monotonic() + 100
+            merge_request,
+            expected_sha="a" * 40,
+            source_branch="feat",
+            deadline=time.monotonic() + 100,
         )
     current_merge_request.approve.assert_called_once()
     assert merge_request.manager.get.call_count == 2
@@ -1778,7 +1720,7 @@ def test_approve_advisory_merge_request_retry_deadline() -> None:
         pytest.raises(tekton.CheckStepError, match="approving the advisory") as caught,
     ):
         create_advisory.create_advisory._approve_advisory_merge_request(
-            merge_request, deadline=35
+            merge_request, expected_sha="a" * 40, source_branch="feat", deadline=35
         )
     assert isinstance(caught.value.__cause__, TimeoutError)
     assert sleep.call_args_list == [mock.call(10), mock.call(20), mock.call(5)]
@@ -1789,10 +1731,10 @@ def test_approve_advisory_merge_request_retry_deadline() -> None:
     ]
 
 
-def test_finish_from_merged_uses_known_advisory_metadata(
+def test_finish_uses_published_advisory_metadata(
     tmp_path: Path, creds: gitlab.GitLabCredentials
 ) -> None:
-    """Write portal URLs from known path/type/name after verifying main."""
+    """Write portal URLs from the published advisory after syncing main."""
     client = mock.Mock()
     merge_request = mock.Mock()
     merge_request.web_url = "https://gitlab.example.com/g/r/-/merge_requests/1"
@@ -1819,6 +1761,7 @@ def test_finish_from_merged_uses_known_advisory_metadata(
         mock.patch(f"{TASK}.create_advisory.git.sync_to_origin_main") as sync_main,
     ):
         out = create_advisory.create_advisory._finish_from_merged_merge_request(
+            expected_sha="a" * 40,
             gitlab_client=client,
             credentials=creds,
             repo_root=tmp_path,
@@ -1828,8 +1771,6 @@ def test_finish_from_merged_uses_known_advisory_metadata(
             stderr_path=tmp_path / "e.log",
             result_paths=results,
             yaml_repo_path=yaml_repo_path,
-            advisory_type="RHSA",
-            advisory_name="2025:0042",
             deadline=time.monotonic() + 100,
         )
     sync_main.assert_called_once()
@@ -1848,10 +1789,11 @@ def test_finish_from_merged_uses_known_advisory_metadata(
 def test_finish_cancels_auto_merge_after_wait_failure(
     tmp_path: Path, creds: gitlab.GitLabCredentials, merged_during_cleanup: bool
 ) -> None:
-    """Cancel a timed-out train or finish if it merged during cancellation."""
+    """Cancel a timed-out train only if it has not already merged."""
     merge_request = mock.Mock()
     merge_request.web_url = "https://gitlab.example.com/g/r/-/merge_requests/7"
     merge_request.state = "opened"
+    merge_request.manager.get.return_value = _pinned_merge_request("feat", "a" * 40)
     merge_request.manager.get.return_value.state = (
         "merged" if merged_during_cleanup else "opened"
     )
@@ -1861,7 +1803,9 @@ def test_finish_cancels_auto_merge_after_wait_failure(
     yaml_repo_path = "data/advisories/t/2025/0042/advisory.yaml"
     published = tmp_path / yaml_repo_path
     published.parent.mkdir(parents=True)
-    published.write_text("spec:\n  type: RHSA\n", encoding="utf-8")
+    published.write_text(
+        "metadata: {name: '2025:0042'}\nspec: {type: RHSA}\n", encoding="utf-8"
+    )
     results = {
         "result": tmp_path / "r",
         "advisory_url": tmp_path / "u",
@@ -1890,8 +1834,7 @@ def test_finish_cancels_auto_merge_after_wait_failure(
             result_paths=results,
             deadline=time.monotonic() + 100,
             yaml_repo_path=yaml_repo_path,
-            advisory_type="RHSA",
-            advisory_name="2025:0042",
+            expected_sha="a" * 40,
         )
         if merged_during_cleanup:
             assert (
@@ -1905,20 +1848,46 @@ def test_finish_cancels_auto_merge_after_wait_failure(
                 create_advisory.create_advisory._finish_from_merged_merge_request(**kwargs)
             sync_main.assert_not_called()
             assert not results["result"].exists()
-    cancel.assert_called_once()
+    assert cancel.called is not merged_during_cleanup
     merge_request.manager.get.assert_called_once_with(
         merge_request.get_id.return_value, timeout=30, max_retries=0
     )
 
 
-def test_finish_reports_uncertain_auto_merge_after_cancel_failure(
-    tmp_path: Path, creds: gitlab.GitLabCredentials
+@pytest.mark.parametrize("request_failed", [False, True])
+@pytest.mark.parametrize("after_cancel", ["opened", "merged", "changed", "unavailable"])
+def test_finish_rechecks_merge_after_uncertain_cancellation(
+    tmp_path: Path, creds: gitlab.GitLabCredentials, request_failed: bool, after_cancel: str
 ) -> None:
-    """Tell the operator when a failed task may still merge its advisory."""
+    """Check publication only after confirming the pinned revision merged."""
     merge_request = mock.Mock()
     merge_request.web_url = "https://gitlab.example.com/g/r/-/merge_requests/7"
-    merge_request.state = "opened"
-    merge_request.manager.get.return_value.state = "opened"
+    merge_request.state = "merged" if after_cancel == "changed" else "opened"
+    before = _pinned_merge_request("feat", "a" * 40)
+    after = _pinned_merge_request("feat", "b" * 40 if after_cancel == "changed" else "a" * 40)
+    after.state = "opened" if after_cancel == "opened" else "merged"
+    unavailable = GitlabError("GitLab unavailable", response_code=503)
+    merge_request.manager.get.side_effect = [
+        before,
+        unavailable if after_cancel == "unavailable" else after,
+    ]
+    merge_request._update_attrs.side_effect = lambda attrs: setattr(
+        merge_request, "state", attrs["state"]
+    )
+    path = "data/t/2025/0042.yaml"
+    published = tmp_path / path
+    published.parent.mkdir(parents=True)
+    published.write_text("metadata: {name: '2025:0042'}\nspec: {type: RHSA}\n")
+    results = {
+        "result": tmp_path / "result",
+        "advisory_url": tmp_path / "url",
+        "advisory_internal_url": tmp_path / "internal-url",
+    }
+    outcome = (
+        nullcontext()
+        if after_cancel == "merged"
+        else pytest.raises(RuntimeError, match="auto-merge")
+    )
     with (
         mock.patch(f"{TASK}.create_advisory._approve_advisory_merge_request"),
         mock.patch(
@@ -1927,11 +1896,19 @@ def test_finish_reports_uncertain_auto_merge_after_cancel_failure(
         ),
         mock.patch(
             f"{TASK}.create_advisory.gitlab.cancel_merge_request_auto_merge",
-            side_effect=GitlabError("GitLab unavailable", response_code=503),
+            return_value=False,
+            side_effect=(
+                GitlabError("GitLab unavailable", response_code=503)
+                if request_failed
+                else None
+            ),
         ),
-        pytest.raises(RuntimeError, match="may merge after this task fails"),
+        mock.patch(f"{TASK}.create_advisory.git.sync_to_origin_main") as sync_main,
+        outcome,
     ):
         create_advisory.create_advisory._finish_from_merged_merge_request(
+            yaml_repo_path=path,
+            expected_sha="a" * 40,
             gitlab_client=mock.Mock(),
             credentials=creds,
             repo_root=tmp_path,
@@ -1939,15 +1916,18 @@ def test_finish_reports_uncertain_auto_merge_after_cancel_failure(
             source_branch="feat",
             url_prefix="https://access.stage.redhat.com/errata",
             stderr_path=tmp_path / "e.log",
-            result_paths={},
+            result_paths=results,
             deadline=time.monotonic() + 100,
         )
+    assert merge_request.manager.get.call_count == 2
+    assert sync_main.called is (after_cancel == "merged")
+    assert results["result"].exists() is (after_cancel == "merged")
 
 
 def test_finish_reports_unknown_merge_state_if_cleanup_refresh_fails(
     tmp_path: Path, creds: gitlab.GitLabCredentials
 ) -> None:
-    """Require an MR state check after canceling a timed-out train entry."""
+    """Leave the train alone when the current MR state cannot be verified."""
     merge_request = mock.Mock()
     merge_request.web_url = "https://gitlab.example.com/g/r/-/merge_requests/7"
     merge_request.state = "opened"
@@ -1963,10 +1943,12 @@ def test_finish_reports_unknown_merge_state_if_cleanup_refresh_fails(
         mock.patch(
             f"{TASK}.create_advisory.gitlab.cancel_merge_request_auto_merge",
             return_value=True,
-        ),
+        ) as cancel,
         pytest.raises(RuntimeError, match="could not confirm whether"),
     ):
         create_advisory.create_advisory._finish_from_merged_merge_request(
+            yaml_repo_path="data/t/2025/0042.yaml",
+            expected_sha="a" * 40,
             gitlab_client=mock.Mock(),
             credentials=creds,
             repo_root=tmp_path,
@@ -1977,6 +1959,7 @@ def test_finish_reports_unknown_merge_state_if_cleanup_refresh_fails(
             result_paths={},
             deadline=time.monotonic() + 100,
         )
+    cancel.assert_not_called()
 
 
 def test_finish_reused_mr_does_not_cancel_train_even_if_it_queued(
@@ -1986,6 +1969,7 @@ def test_finish_reused_mr_does_not_cancel_train_even_if_it_queued(
     merge_request = mock.Mock()
     merge_request.web_url = "https://gitlab.example.com/g/r/-/merge_requests/7"
     merge_request.state = "opened"
+    merge_request.manager.get.return_value = _pinned_merge_request("feat", "a" * 40)
     merge_request.manager.get.return_value.state = "opened"
 
     def _joining_wait_failure(*_args: Any, **kwargs: Any) -> None:
@@ -2004,6 +1988,8 @@ def test_finish_reused_mr_does_not_cancel_train_even_if_it_queued(
         pytest.raises(RuntimeError, match="may still merge after this task fails"),
     ):
         create_advisory.create_advisory._finish_from_merged_merge_request(
+            yaml_repo_path="data/t/2025/0042.yaml",
+            expected_sha="a" * 40,
             gitlab_client=mock.Mock(),
             credentials=creds,
             repo_root=tmp_path,
@@ -2038,6 +2024,7 @@ def test_finish_from_merged_fails_when_yaml_missing_on_main(
         pytest.raises(tekton.CheckStepError, match="not found on main"),
     ):
         create_advisory.create_advisory._finish_from_merged_merge_request(
+            expected_sha="a" * 40,
             gitlab_client=client,
             credentials=creds,
             repo_root=tmp_path,
@@ -2047,8 +2034,6 @@ def test_finish_from_merged_fails_when_yaml_missing_on_main(
             stderr_path=tmp_path / "e.log",
             result_paths=results,
             yaml_repo_path="data/advisories/t/2025/0042/advisory.yaml",
-            advisory_type="RHSA",
-            advisory_name="2025:0042",
             deadline=time.monotonic() + 100,
         )
     assert not results["result"].exists()
@@ -2069,10 +2054,12 @@ def test_finish_from_merged_fails_when_mr_still_open(
         "advisory_internal_url": tmp_path / "i",
     }
     with (
+        mock.patch(f"{TASK}.create_advisory._approve_advisory_merge_request"),
         mock.patch(f"{TASK}.create_advisory.gitlab.push_merge_request_to_main"),
         pytest.raises(tekton.CheckStepError, match="is not merged"),
     ):
         create_advisory.create_advisory._finish_from_merged_merge_request(
+            expected_sha="a" * 40,
             gitlab_client=client,
             credentials=creds,
             repo_root=tmp_path,
@@ -2082,8 +2069,6 @@ def test_finish_from_merged_fails_when_mr_still_open(
             stderr_path=tmp_path / "e.log",
             result_paths=results,
             yaml_repo_path="data/advisories/t/2025/0042/advisory.yaml",
-            advisory_type="RHSA",
-            advisory_name="2025:0042",
             deadline=time.monotonic() + 100,
         )
     assert not results["result"].exists()
@@ -2428,67 +2413,6 @@ def test_run_create_advisory_happy_path_writes_portal_url(
     )
 
 
-def test_try_finish_continues_when_branch_missing(tmp_path: Path) -> None:
-    """Do not re-walk main when neither an MR nor the source branch exists."""
-    repo = tmp_path / "repo"
-    base = repo / "data" / "advisories" / "t" / "2025" / "0001"
-    base.mkdir(parents=True)
-    (base / "advisory.yaml").write_text(
-        "metadata:\n  name: '2025:0001'\nspec:\n  type: RHSA\n  content:\n"
-        "    images:\n      - containerImage: q.io/i\n        tags: ['t']\n"
-        "        repository: r\n",
-        encoding="utf-8",
-    )
-    work = tmp_path / "work"
-    work.mkdir()
-    results = {
-        "result": tmp_path / "res",
-        "advisory_url": tmp_path / "url",
-        "advisory_internal_url": tmp_path / "internal",
-    }
-    with (
-        mock.patch(
-            f"{TASK}.create_advisory.gitlab.find_open_merge_request_by_source_branch",
-            return_value=None,
-        ),
-        mock.patch(
-            f"{TASK}.create_advisory.git.remote_branch_exists",
-            return_value=False,
-        ),
-        mock.patch(f"{TASK}.create_advisory.git.sync_to_origin_main") as sync_main,
-    ):
-        finished = create_advisory.create_advisory._try_finish_via_existing_merge_request(
-            gitlab_client=mock.Mock(),
-            credentials=mock.Mock(git_repo="https://gitlab.example.com/g/r.git"),
-            repo_root=repo,
-            work_dir=work,
-            decoded={
-                "content": {
-                    "images": [
-                        {
-                            "containerImage": "q.io/i",
-                            "tags": ["t"],
-                            "repository": "r",
-                        }
-                    ]
-                }
-            },
-            advisory_base=repo / "data" / "advisories" / "t",
-            content_list_path=".content.images",
-            content_type="image",
-            source_branch="konflux-advisory-t-abc",
-            component_group="g",
-            internal_request_pr_name="pr",
-            task_run_name="tr",
-            url_prefix="https://access.redhat.com/errata",
-            stderr_path=tmp_path / "e.log",
-            result_paths=results,
-            deadline=time.monotonic() + 100,
-        )
-    assert finished is False
-    sync_main.assert_not_called()
-
-
 def test_sync_main_skips_walk_when_main_sha_unchanged(tmp_path: Path) -> None:
     """Skip the published-content walk when origin/main did not move."""
     repo = tmp_path / "repo"
@@ -2562,15 +2486,27 @@ def test_claim_source_branch_uses_create_only_push(tmp_path: Path) -> None:
         tmp_path,
         "konflux-advisory-t-abc",
         stderr_path=tmp_path / "e.log",
+        timeout=30,
     )
 
 
-def test_try_finish_waits_for_merge_request_when_branch_exists(tmp_path: Path) -> None:
+@pytest.mark.parametrize("different_revision", [False, True])
+def test_try_finish_waits_for_merge_request_when_branch_exists(
+    tmp_path: Path, different_revision: bool
+) -> None:
     """Poll for an MR when the source branch exists without an open request."""
     repo = tmp_path / "repo"
     work = tmp_path / "work"
     work.mkdir()
-    merge_request = mock.Mock()
+    sha = "a" * 40
+    merge_request = mock.Mock(
+        sha=sha,
+        project_id=1,
+        source_project_id=1,
+        target_project_id=1,
+        source_branch="konflux-advisory-t-abc",
+        target_branch="main",
+    )
     merge_request.changes.return_value = {
         "changes": [{"new_path": "data/advisories/t/2025/0001/advisory.yaml"}]
     }
@@ -2580,6 +2516,10 @@ def test_try_finish_waits_for_merge_request_when_branch_exists(tmp_path: Path) -
         "advisory_internal_url": tmp_path / "internal",
     }
     with (
+        mock.patch(
+            f"{TASK}.create_advisory.git.remote_branch_sha",
+            return_value="b" * 40 if different_revision else sha,
+        ),
         mock.patch(
             f"{TASK}.create_advisory.gitlab.find_open_merge_request_by_source_branch",
             return_value=None,
@@ -2598,29 +2538,35 @@ def test_try_finish_waits_for_merge_request_when_branch_exists(tmp_path: Path) -
         ) as finish,
         mock.patch(f"{TASK}.create_advisory.gitlab.get_or_create_merge_request") as create_mr,
     ):
-        finished = create_advisory.create_advisory._try_finish_via_existing_merge_request(
-            gitlab_client=mock.Mock(),
-            credentials=mock.Mock(git_repo="https://gitlab.example.com/g/r.git"),
-            repo_root=repo,
-            work_dir=work,
-            decoded={"content": {"images": [{"x": 1}]}},
-            advisory_base=repo / "data" / "advisories" / "t",
-            content_list_path=".content.images",
-            content_type="image",
-            source_branch="konflux-advisory-t-abc",
-            component_group="g",
-            internal_request_pr_name="pr",
-            task_run_name="tr",
-            url_prefix="https://access.redhat.com/errata",
-            stderr_path=tmp_path / "e.log",
-            result_paths=results,
-            deadline=time.monotonic() + 100,
-        )
+        with (
+            pytest.raises(ValueError, match="changed during advisory recovery")
+            if (different_revision)
+            else nullcontext()
+        ):
+            finished = create_advisory.create_advisory._try_finish_via_existing_merge_request(
+                finish_if_published=mock.Mock(return_value=False),
+                validate_revision=mock.Mock(),
+                gitlab_client=mock.Mock(),
+                credentials=mock.Mock(git_repo="https://gitlab.example.com/g/r.git"),
+                repo_root=repo,
+                source_branch="konflux-advisory-t-abc",
+                component_group="g",
+                internal_request_pr_name="pr",
+                task_run_name="tr",
+                url_prefix="https://access.redhat.com/errata",
+                stderr_path=tmp_path / "e.log",
+                result_paths=results,
+                deadline=time.monotonic() + 100,
+            )
+    if different_revision:
+        finish.assert_not_called()
+        return
     assert finished is True
     wait_mr.assert_called_once()
     create_mr.assert_not_called()
     assert finish.call_args.kwargs["owns_advisory_branch"] is False
     finish.assert_called_once()
+    assert finish.call_args.kwargs["expected_sha"] == sha
 
 
 def test_run_create_advisory_releases_claimed_branch_on_post_claim_idempotency(
@@ -2701,20 +2647,16 @@ def test_run_create_advisory_releases_claimed_branch_on_post_claim_idempotency(
     reserve.assert_not_called()
 
 
-def test_commit_and_merge_push_race_joins_competitor_mr(
+def test_commit_and_merge_push_race_requires_revalidation(
     tmp_path: Path, creds: gitlab.GitLabCredentials
 ) -> None:
-    """Report the merged advisory from a competing MR after a rejected push."""
+    """Leave a changed branch intact and require a fresh validation."""
     client = mock.Mock()
     claim_holder: dict[str, Any] = {"branch": "konflux-advisory-t-deadbeef0001"}
     results = {
         "result": tmp_path / "r",
         "advisory_url": tmp_path / "u",
         "advisory_internal_url": tmp_path / "i",
-    }
-    merge_request = mock.Mock()
-    merge_request.changes.return_value = {
-        "changes": [{"new_path": "data/advisories/t/2025/0999/advisory.yaml"}]
     }
     with (
         mock.patch(f"{TASK}.create_advisory.git.checkout"),
@@ -2731,16 +2673,10 @@ def test_commit_and_merge_push_race_joins_competitor_mr(
             f"{TASK}.create_advisory.git.remote_branch_sha",
             return_value="remotesha",
         ),
-        mock.patch(
-            f"{TASK}.create_advisory.gitlab.wait_for_open_merge_request_by_source_branch",
-            return_value=merge_request,
-        ),
-        mock.patch(
-            f"{TASK}.create_advisory._finish_from_merged_merge_request",
-            return_value="data/advisories/t/2025/0999/advisory.yaml",
-        ) as finish,
+        mock.patch(f"{TASK}.create_advisory._finish_from_merged_merge_request") as finish,
+        pytest.raises(ValueError, match="advanced to remotesha"),
     ):
-        out = create_advisory.create_advisory._commit_and_merge_new_advisory(
+        create_advisory.create_advisory._commit_and_merge_new_advisory(
             client,
             creds,
             tmp_path,
@@ -2751,16 +2687,13 @@ def test_commit_and_merge_push_race_joins_competitor_mr(
             "task-run-1",
             "https://access.redhat.com/errata",
             results,
-            advisory_type="RHSA",
-            advisory_name="2025:1234",
             claim_commit_sha="claimsha",
             claim_holder=claim_holder,
             stderr_path=tmp_path / "e.log",
             deadline=time.monotonic() + 100,
         )
-    finish.assert_called_once()
+    finish.assert_not_called()
     assert claim_holder["branch"] is None
-    assert out == "data/advisories/t/2025/0999/advisory.yaml"
 
 
 def test_commit_and_merge_rejects_push_when_remote_still_at_claim(
@@ -2768,6 +2701,7 @@ def test_commit_and_merge_rejects_push_when_remote_still_at_claim(
 ) -> None:
     """Propagate a failed push when the remote branch never left the claim commit."""
     client = mock.Mock()
+    claim_holder = {"branch": "konflux-advisory-t-deadbeef0001"}
     results = {
         "result": tmp_path / "r",
         "advisory_url": tmp_path / "u",
@@ -2801,12 +2735,42 @@ def test_commit_and_merge_rejects_push_when_remote_still_at_claim(
             "task-run-1",
             "https://access.redhat.com/errata",
             results,
-            advisory_type="RHSA",
-            advisory_name="2025:1234",
             claim_commit_sha="claimsha",
+            claim_holder=claim_holder,
             stderr_path=tmp_path / "e.log",
             deadline=time.monotonic() + 100,
         )
+    assert claim_holder["branch"] is None
+
+
+@pytest.mark.parametrize(
+    ("probe_values", "retry_push"),
+    [(("502", "claimsha"), True), (("502",) * 3, False), (("localsha",), False)],
+)
+def test_push_reconciles_transient_failure(
+    tmp_path: Path, probe_values: tuple[str, ...], retry_push: bool
+) -> None:
+    """Retry a failed push only when the probe confirms the claim did not advance."""
+    task = create_advisory.create_advisory
+    push_error = subprocess.CalledProcessError(1, ["git", "push"], stderr="HTTP 502")
+    probe_error = subprocess.CalledProcessError(1, ["git", "ls-remote"], stderr="HTTP 502")
+    push = mock.Mock(side_effect=[push_error, None])
+    probe_results = [probe_error if value == "502" else value for value in probe_values]
+    error = (
+        pytest.raises(tekton.CheckStepError) if probe_values[-1] == "502" else nullcontext()
+    )
+    with (
+        mock.patch("time.sleep"),
+        mock.patch.object(task.git, "remote_branch_sha", side_effect=probe_results),
+        error as caught,
+    ):
+        assert task._push_or_read_remote_tip(
+            push, tmp_path, "feat", tmp_path / "stderr", claim_sha="claimsha"
+        ) == (None if retry_push else "localsha")
+    assert push.call_count == (2 if retry_push else 1)
+    if caught:
+        assert caught.value.cause is push_error
+        assert caught.value.__cause__ is probe_error
 
 
 def test_release_claimed_work_looks_up_open_merge_request(
@@ -2867,7 +2831,9 @@ def test_release_claimed_work_logs_merge_request_lookup_failure(
     )
 
 
-@pytest.mark.parametrize("failure_kind", ["creation", "approval", "timeout", "other_step"])
+@pytest.mark.parametrize(
+    "failure_kind", ["creation", "approval", "timeout", "other_step", "late_push"]
+)
 def test_run_create_advisory_cleanup_after_failure(
     tmp_path: Path,
     creds: gitlab.GitLabCredentials,
@@ -2890,7 +2856,21 @@ def test_run_create_advisory_cleanup_after_failure(
     }
     client = mock.Mock()
     merge_request = mock.Mock()
-    if failure_kind == "creation":
+    remote_tip = "claimsha"
+    probes = 0
+
+    def probe_tip(*args: Any, **kwargs: Any) -> str:
+        nonlocal remote_tip, probes
+        observed_tip = remote_tip
+        probes += 1
+        if probes == 3:
+            # The last response still contains the claim SHA when the timed-out write lands.
+            remote_tip = "advisory-sha"
+        return observed_tip
+
+    if failure_kind == "late_push":
+        error = subprocess.TimeoutExpired(["git", "push"], 30)
+    elif failure_kind == "creation":
         error = RuntimeError("mr created remotely but not returned")
     else:
         action = (
@@ -2969,7 +2949,19 @@ def test_run_create_advisory_cleanup_after_failure(
         )
         stack.enter_context(mock.patch(f"{TASK}.create_advisory.git.checkout"))
         stack.enter_context(mock.patch(f"{TASK}.create_advisory.git.index_add_commit"))
-        stack.enter_context(mock.patch(f"{TASK}.create_advisory.git.push"))
+        stack.enter_context(mock.patch("time.sleep"))
+        stack.enter_context(
+            mock.patch(
+                f"{TASK}.create_advisory.git.push",
+                side_effect=error if failure_kind == "late_push" else None,
+            )
+        )
+        stack.enter_context(
+            mock.patch(f"{TASK}.create_advisory.git.remote_branch_sha", side_effect=probe_tip)
+        )
+        delete_branch = stack.enter_context(
+            mock.patch(f"{TASK}.create_advisory.gitlab.delete_remote_branch")
+        )
         stack.enter_context(
             mock.patch(
                 f"{TASK}.create_advisory.gitlab.get_or_create_merge_request",
@@ -3020,6 +3012,9 @@ def test_run_create_advisory_cleanup_after_failure(
     assert not results["result"].exists()
     find_mr.assert_not_called()
     cleanup.assert_not_called()
+    delete_branch.assert_not_called()
+    if failure_kind == "late_push":
+        assert remote_tip == "advisory-sha"
 
 
 def test_release_claimed_work_logs_branch_delete_failure(
@@ -3047,7 +3042,7 @@ def test_release_claimed_work_logs_branch_delete_failure(
     assert warn.call_args.args[0] == "failed to delete claimed branch %s: %s"
 
 
-def test_recover_after_merge_request_wait_timeout_without_branch(
+def test_recover_advisory_branch_without_branch(
     tmp_path: Path,
 ) -> None:
     """Rerun idempotency when the source branch disappeared after a wait timeout."""
@@ -3070,15 +3065,12 @@ def test_recover_after_merge_request_wait_timeout_without_branch(
         ) as sync_finish,
         mock.patch(f"{TASK}.create_advisory._release_claimed_work") as release,
     ):
-        finished = create_advisory.create_advisory._recover_after_merge_request_wait_timeout(
+        finished = create_advisory.create_advisory._recover_advisory_branch(
+            finish_if_published=sync_finish,
+            validate_revision=mock.Mock(),
             gitlab_client=mock.Mock(),
             credentials=mock.Mock(git_repo="https://gitlab.example.com/g/r.git"),
             repo_root=repo,
-            work_dir=work,
-            decoded={"content": {"images": [{"x": 1}]}},
-            advisory_base=repo / "data" / "advisories" / "t",
-            content_list_path=".content.images",
-            content_type="image",
             source_branch="konflux-advisory-t-abc",
             component_group="g",
             internal_request_pr_name="pr",
@@ -3091,69 +3083,6 @@ def test_recover_after_merge_request_wait_timeout_without_branch(
     assert finished is True
     sync_finish.assert_called_once()
     release.assert_not_called()
-
-
-def test_recover_after_merge_request_wait_timeout_creates_merge_request(
-    tmp_path: Path,
-) -> None:
-    """Open an MR for a remote advisory branch that has no open request."""
-    repo = tmp_path / "repo"
-    work = tmp_path / "work"
-    work.mkdir()
-    merge_request = mock.Mock()
-    results = {
-        "result": tmp_path / "res",
-        "advisory_url": tmp_path / "url",
-        "advisory_internal_url": tmp_path / "internal",
-    }
-    with (
-        mock.patch(
-            f"{TASK}.create_advisory._sync_main_and_finish_if_published",
-            return_value=False,
-        ),
-        mock.patch(
-            f"{TASK}.create_advisory.git.remote_branch_exists",
-            return_value=True,
-        ),
-        mock.patch(
-            f"{TASK}.create_advisory._is_claim_only_branch",
-            return_value=False,
-        ),
-        mock.patch(
-            f"{TASK}.create_advisory.gitlab.get_or_create_merge_request",
-            return_value=merge_request,
-        ) as create_mr,
-        mock.patch(
-            f"{TASK}.create_advisory._finish_from_merged_merge_request",
-            return_value="data/advisories/t/2025/0001/advisory.yaml",
-        ) as finish,
-        mock.patch(
-            f"{TASK}.create_advisory.gitlab.wait_for_open_merge_request_by_source_branch",
-        ) as wait_mr,
-    ):
-        finished = create_advisory.create_advisory._recover_after_merge_request_wait_timeout(
-            gitlab_client=mock.Mock(),
-            credentials=mock.Mock(git_repo="https://gitlab.example.com/g/r.git"),
-            repo_root=repo,
-            work_dir=work,
-            decoded={"content": {"images": [{"x": 1}]}},
-            advisory_base=repo / "data" / "advisories" / "t",
-            content_list_path=".content.images",
-            content_type="image",
-            source_branch="konflux-advisory-t-abc",
-            component_group="g",
-            internal_request_pr_name="pr",
-            task_run_name="tr",
-            url_prefix="https://access.redhat.com/errata",
-            stderr_path=tmp_path / "e.log",
-            result_paths=results,
-            deadline=time.monotonic() + 100,
-        )
-    assert finished is True
-    create_mr.assert_called_once()
-    finish.assert_called_once()
-    assert finish.call_args.kwargs["owns_advisory_branch"] is False
-    wait_mr.assert_not_called()
 
 
 def test_run_create_advisory_joins_advanced_branch_when_claim_fails(
@@ -3209,7 +3138,7 @@ def test_run_create_advisory_joins_advanced_branch_when_claim_fails(
             return_value=(False, None),
         ),
         mock.patch(
-            f"{TASK}.create_advisory._recover_after_merge_request_wait_timeout",
+            f"{TASK}.create_advisory._recover_advisory_branch",
             return_value=True,
         ) as recover,
         mock.patch(
@@ -3464,18 +3393,6 @@ def test_reraise_gitlab_api_error_propagates_other_errors() -> None:
             create_advisory.create_advisory._reraise_gitlab_api_error(exc)
 
 
-def test_advisory_yaml_path_from_merge_request_returns_none() -> None:
-    """Return None when MR changes do not include an advisory.yaml path."""
-    merge_request = mock.Mock()
-    merge_request.changes.return_value = {
-        "changes": [{"new_path": "README.md"}],
-    }
-    assert (
-        create_advisory.create_advisory._advisory_yaml_path_from_merge_request(merge_request)
-        is None
-    )
-
-
 def test_sync_main_and_finish_runs_published_walk_when_main_moved(
     tmp_path: Path,
 ) -> None:
@@ -3536,292 +3453,6 @@ def test_release_claimed_work_noop_without_branch(
     cleanup.assert_not_called()
 
 
-def test_is_claim_only_branch_when_tip_is_ancestor_of_main(
-    tmp_path: Path,
-) -> None:
-    """Treat a branch as claim-only when its tip is an ancestor of main."""
-    with (
-        mock.patch(
-            f"{TASK}.create_advisory.git.remote_branch_sha",
-            side_effect=["claim-sha", "newer-main-sha"],
-        ),
-        mock.patch(
-            f"{TASK}.create_advisory.git.is_ancestor",
-            return_value=True,
-        ) as is_ancestor,
-    ):
-        assert create_advisory.create_advisory._is_claim_only_branch(
-            tmp_path,
-            "feat",
-            stderr_path=tmp_path / "e.log",
-        )
-    is_ancestor.assert_called_once_with(
-        tmp_path,
-        "claim-sha",
-        "origin/main",
-        stderr_path=tmp_path / "e.log",
-    )
-
-
-def test_is_claim_only_branch_false_when_tip_not_ancestor(
-    tmp_path: Path,
-) -> None:
-    """Return False when the branch has commits that are not on main."""
-    with (
-        mock.patch(
-            f"{TASK}.create_advisory.git.remote_branch_sha",
-            side_effect=["work-sha", "main-sha"],
-        ),
-        mock.patch(
-            f"{TASK}.create_advisory.git.is_ancestor",
-            return_value=False,
-        ),
-    ):
-        assert not create_advisory.create_advisory._is_claim_only_branch(
-            tmp_path,
-            "feat",
-            stderr_path=tmp_path / "e.log",
-        )
-
-
-def test_is_claim_only_branch_false_when_branch_or_main_missing(
-    tmp_path: Path,
-) -> None:
-    """Return False when the branch or main SHA cannot be resolved."""
-    with mock.patch(
-        f"{TASK}.create_advisory.git.remote_branch_sha",
-        return_value=None,
-    ):
-        assert not create_advisory.create_advisory._is_claim_only_branch(
-            tmp_path,
-            "feat",
-            stderr_path=tmp_path / "e.log",
-        )
-    with mock.patch(
-        f"{TASK}.create_advisory.git.remote_branch_sha",
-        side_effect=["branch-sha", None],
-    ):
-        assert not create_advisory.create_advisory._is_claim_only_branch(
-            tmp_path,
-            "feat",
-            stderr_path=tmp_path / "e.log",
-        )
-
-
-def test_recover_after_timeout_retains_unowned_claim_branch(tmp_path: Path) -> None:
-    """Do not delete another task's claim branch while checking published content."""
-    repo = tmp_path / "repo"
-    work = tmp_path / "work"
-    work.mkdir()
-    results = {
-        "result": tmp_path / "res",
-        "advisory_url": tmp_path / "url",
-        "advisory_internal_url": tmp_path / "internal",
-    }
-    with (
-        mock.patch(
-            f"{TASK}.create_advisory._is_claim_only_branch",
-            return_value=True,
-        ),
-        mock.patch(f"{TASK}.create_advisory._release_claimed_work") as release,
-        mock.patch(
-            f"{TASK}.create_advisory._sync_main_and_finish_if_published",
-            return_value=True,
-        ),
-        mock.patch(
-            f"{TASK}.create_advisory.git.remote_branch_exists",
-            return_value=False,
-        ),
-    ):
-        finished = create_advisory.create_advisory._recover_after_merge_request_wait_timeout(
-            gitlab_client=mock.Mock(),
-            credentials=mock.Mock(git_repo="https://gitlab.example.com/g/r.git"),
-            repo_root=repo,
-            work_dir=work,
-            decoded={"content": {"images": [{"x": 1}]}},
-            advisory_base=repo / "data" / "advisories" / "t",
-            content_list_path=".content.images",
-            content_type="image",
-            source_branch="konflux-advisory-t-abc",
-            component_group="g",
-            internal_request_pr_name="pr",
-            task_run_name="tr",
-            url_prefix="https://access.redhat.com/errata",
-            stderr_path=tmp_path / "e.log",
-            result_paths=results,
-            deadline=time.monotonic() + 100,
-        )
-    assert finished is True
-    release.assert_not_called()
-
-
-def test_recover_after_timeout_returns_false_for_claim_only_after_sync(
-    tmp_path: Path,
-) -> None:
-    """Stop when the remaining remote branch is still claim-only."""
-    repo = tmp_path / "repo"
-    work = tmp_path / "work"
-    work.mkdir()
-    results = {
-        "result": tmp_path / "res",
-        "advisory_url": tmp_path / "url",
-        "advisory_internal_url": tmp_path / "internal",
-    }
-    with (
-        mock.patch(
-            f"{TASK}.create_advisory._is_claim_only_branch",
-            return_value=True,
-        ),
-        mock.patch(f"{TASK}.create_advisory._release_claimed_work") as release,
-        mock.patch(
-            f"{TASK}.create_advisory._sync_main_and_finish_if_published",
-            return_value=False,
-        ),
-        mock.patch(
-            f"{TASK}.create_advisory.git.remote_branch_exists",
-            return_value=True,
-        ),
-    ):
-        finished = create_advisory.create_advisory._recover_after_merge_request_wait_timeout(
-            gitlab_client=mock.Mock(),
-            credentials=mock.Mock(git_repo="https://gitlab.example.com/g/r.git"),
-            repo_root=repo,
-            work_dir=work,
-            decoded={"content": {"images": [{"x": 1}]}},
-            advisory_base=repo / "data" / "advisories" / "t",
-            content_list_path=".content.images",
-            content_type="image",
-            source_branch="konflux-advisory-t-abc",
-            component_group="g",
-            internal_request_pr_name="pr",
-            task_run_name="tr",
-            url_prefix="https://access.redhat.com/errata",
-            stderr_path=tmp_path / "e.log",
-            result_paths=results,
-            deadline=time.monotonic() + 100,
-        )
-    assert finished is False
-    release.assert_not_called()
-
-
-def test_finish_from_merged_reads_published_yaml_without_known_metadata(
-    tmp_path: Path, creds: gitlab.GitLabCredentials
-) -> None:
-    """Load type/name from main when the caller did not pass them."""
-    client = mock.Mock()
-    merge_request = mock.Mock()
-    merge_request.web_url = "https://gitlab.example.com/g/r/-/merge_requests/1"
-    merge_request.state = "merged"
-    merge_request.merge_commit_sha = "abc123"
-    yaml_repo_path = "data/advisories/t/2025/0042/advisory.yaml"
-    published = tmp_path / yaml_repo_path
-    published.parent.mkdir(parents=True)
-    published.write_text(
-        "metadata:\n  name: '2025:0042'\nspec:\n  type: RHSA\n",
-        encoding="utf-8",
-    )
-    results = {
-        "result": tmp_path / "r",
-        "advisory_url": tmp_path / "u",
-        "advisory_internal_url": tmp_path / "i",
-    }
-    with (
-        mock.patch(f"{TASK}.create_advisory.gitlab.push_merge_request_to_main"),
-        mock.patch(f"{TASK}.create_advisory.git.sync_to_origin_main"),
-    ):
-        out = create_advisory.create_advisory._finish_from_merged_merge_request(
-            gitlab_client=client,
-            credentials=creds,
-            repo_root=tmp_path,
-            merge_request=merge_request,
-            source_branch="feat",
-            url_prefix="https://access.stage.redhat.com/errata",
-            stderr_path=tmp_path / "e.log",
-            result_paths=results,
-            yaml_repo_path=yaml_repo_path,
-            deadline=time.monotonic() + 100,
-        )
-    assert out == yaml_repo_path
-    assert results["result"].read_text(encoding="utf-8") == "Success"
-    assert "RHSA-2025:0042" in results["advisory_url"].read_text(encoding="utf-8")
-
-
-def test_finish_from_merged_resolves_yaml_path_from_mr(
-    tmp_path: Path, creds: gitlab.GitLabCredentials
-) -> None:
-    """Read the advisory path from MR changes when it was not provided."""
-    client = mock.Mock()
-    merge_request = mock.Mock()
-    merge_request.web_url = "https://gitlab.example.com/g/r/-/merge_requests/1"
-    merge_request.state = "merged"
-    merge_request.merge_commit_sha = "abc123"
-    yaml_repo_path = "data/advisories/t/2025/0042/advisory.yaml"
-    merge_request.changes.return_value = {
-        "changes": [{"new_path": yaml_repo_path}],
-    }
-    published = tmp_path / yaml_repo_path
-    published.parent.mkdir(parents=True)
-    published.write_text(
-        "metadata:\n  name: '2025:0042'\nspec:\n  type: RHSA\n",
-        encoding="utf-8",
-    )
-    results = {
-        "result": tmp_path / "r",
-        "advisory_url": tmp_path / "u",
-        "advisory_internal_url": tmp_path / "i",
-    }
-    with (
-        mock.patch(f"{TASK}.create_advisory.gitlab.push_merge_request_to_main"),
-        mock.patch(f"{TASK}.create_advisory.git.sync_to_origin_main"),
-    ):
-        out = create_advisory.create_advisory._finish_from_merged_merge_request(
-            gitlab_client=client,
-            credentials=creds,
-            repo_root=tmp_path,
-            merge_request=merge_request,
-            source_branch="feat",
-            url_prefix="https://access.stage.redhat.com/errata",
-            stderr_path=tmp_path / "e.log",
-            result_paths=results,
-            advisory_type="RHSA",
-            advisory_name="2025:0042",
-            deadline=time.monotonic() + 100,
-        )
-    assert out == yaml_repo_path
-
-
-def test_finish_from_merged_fails_when_mr_has_no_advisory_path(
-    tmp_path: Path, creds: gitlab.GitLabCredentials
-) -> None:
-    """Fail when neither a known path nor MR changes provide advisory.yaml."""
-    client = mock.Mock()
-    merge_request = mock.Mock()
-    merge_request.web_url = "https://gitlab.example.com/g/r/-/merge_requests/1"
-    merge_request.state = "merged"
-    merge_request.merge_commit_sha = "abc123"
-    merge_request.changes.return_value = {"changes": []}
-    results = {
-        "result": tmp_path / "r",
-        "advisory_url": tmp_path / "u",
-        "advisory_internal_url": tmp_path / "i",
-    }
-    with (
-        mock.patch(f"{TASK}.create_advisory.gitlab.push_merge_request_to_main"),
-        pytest.raises(tekton.CheckStepError, match="does not contain an advisory.yaml"),
-    ):
-        create_advisory.create_advisory._finish_from_merged_merge_request(
-            gitlab_client=client,
-            credentials=creds,
-            repo_root=tmp_path,
-            merge_request=merge_request,
-            source_branch="feat",
-            url_prefix="https://access.stage.redhat.com/errata",
-            stderr_path=tmp_path / "e.log",
-            result_paths=results,
-            deadline=time.monotonic() + 100,
-        )
-
-
 def test_try_finish_via_existing_mr_handles_transient_lookup(
     tmp_path: Path, creds: gitlab.GitLabCredentials
 ) -> None:
@@ -3838,14 +3469,11 @@ def test_try_finish_via_existing_mr_handles_transient_lookup(
         mock.patch(f"{TASK}.create_advisory.logger.warning") as warn,
     ):
         finished = create_advisory.create_advisory._try_finish_via_existing_merge_request(
+            finish_if_published=mock.Mock(return_value=False),
+            validate_revision=mock.Mock(),
             gitlab_client=mock.Mock(),
             credentials=creds,
             repo_root=tmp_path,
-            work_dir=tmp_path / "work",
-            decoded={"content": {"images": []}},
-            advisory_base=tmp_path / "data",
-            content_list_path=".content.images",
-            content_type="image",
             source_branch="feat",
             component_group="g",
             internal_request_pr_name="pr",
@@ -3875,14 +3503,11 @@ def test_try_finish_via_existing_mr_reraises_permanent_lookup_error(
         pytest.raises(tekton.CheckStepError, match="GitLab API"),
     ):
         create_advisory.create_advisory._try_finish_via_existing_merge_request(
+            finish_if_published=mock.Mock(return_value=False),
+            validate_revision=mock.Mock(),
             gitlab_client=mock.Mock(),
             credentials=creds,
             repo_root=tmp_path,
-            work_dir=tmp_path / "work",
-            decoded={"content": {"images": []}},
-            advisory_base=tmp_path / "data",
-            content_list_path=".content.images",
-            content_type="image",
             source_branch="feat",
             component_group="g",
             internal_request_pr_name="pr",
@@ -3914,21 +3539,18 @@ def test_try_finish_via_existing_mr_recovers_after_wait_timeout(
         mock.patch(
             f"{TASK}.create_advisory.gitlab.wait_for_open_merge_request_by_source_branch",
             side_effect=TimeoutError("still waiting"),
-        ),
+        ) as wait_for_mr,
         mock.patch(
-            f"{TASK}.create_advisory._recover_after_merge_request_wait_timeout",
+            f"{TASK}.create_advisory._recover_advisory_branch",
             return_value=True,
         ) as recover,
     ):
         finished = create_advisory.create_advisory._try_finish_via_existing_merge_request(
+            finish_if_published=mock.Mock(return_value=False),
+            validate_revision=mock.Mock(),
             gitlab_client=mock.Mock(),
             credentials=creds,
             repo_root=tmp_path,
-            work_dir=tmp_path / "work",
-            decoded={"content": {"images": []}},
-            advisory_base=tmp_path / "data",
-            content_list_path=".content.images",
-            content_type="image",
             source_branch="feat",
             component_group="g",
             internal_request_pr_name="pr",
@@ -3943,7 +3565,8 @@ def test_try_finish_via_existing_mr_recovers_after_wait_timeout(
             deadline=time.monotonic() + 100,
         )
     assert finished is True
-    recover.assert_called_once()
+    assert wait_for_mr.call_args.kwargs["timeout_seconds"] == 60
+    assert recover.call_args.kwargs["deadline"] > time.monotonic() + 60
 
 
 def test_claim_source_branch_returns_false_when_remote_already_exists(
@@ -3962,8 +3585,8 @@ def test_claim_source_branch_returns_false_when_remote_already_exists(
             side_effect=subprocess.CalledProcessError(1, ["git", "push"]),
         ),
         mock.patch(
-            f"{TASK}.create_advisory.git.remote_branch_exists",
-            return_value=True,
+            f"{TASK}.create_advisory.git.remote_branch_sha",
+            return_value="remote-tip",
         ),
     ):
         claimed, sha = create_advisory.create_advisory._claim_source_branch(
@@ -3982,6 +3605,7 @@ def test_commit_and_merge_reraises_push_error_when_remote_branch_missing(
     with (
         mock.patch(f"{TASK}.create_advisory.git.checkout"),
         mock.patch(f"{TASK}.create_advisory.git.index_add_commit"),
+        mock.patch(f"{TASK}.create_advisory.git.rev_parse", return_value="advisory-tip"),
         mock.patch(
             f"{TASK}.create_advisory.git.push",
             side_effect=subprocess.CalledProcessError(1, ["git", "push"]),
@@ -4007,107 +3631,7 @@ def test_commit_and_merge_reraises_push_error_when_remote_branch_missing(
                 "advisory_url": tmp_path / "u",
                 "advisory_internal_url": tmp_path / "i",
             },
-            advisory_type="RHSA",
-            advisory_name="2025:0001",
             stderr_path=tmp_path / "e.log",
-            deadline=time.monotonic() + 100,
-        )
-
-
-def test_commit_and_merge_fails_when_existing_mr_has_wrong_yaml(
-    tmp_path: Path, creds: gitlab.GitLabCredentials
-) -> None:
-    """Fail when another run owns the branch without the expected advisory path."""
-    merge_request = mock.Mock()
-    with (
-        mock.patch(f"{TASK}.create_advisory.git.checkout"),
-        mock.patch(f"{TASK}.create_advisory.git.index_add_commit"),
-        mock.patch(
-            f"{TASK}.create_advisory.git.push",
-            side_effect=subprocess.CalledProcessError(1, ["git", "push"]),
-        ),
-        mock.patch(
-            f"{TASK}.create_advisory.git.remote_branch_sha",
-            return_value="other-sha",
-        ),
-        mock.patch(
-            f"{TASK}.create_advisory.git.rev_parse",
-            return_value="local-sha",
-        ),
-        mock.patch(
-            f"{TASK}.create_advisory.gitlab.wait_for_open_merge_request_by_source_branch",
-            return_value=merge_request,
-        ),
-        mock.patch(
-            f"{TASK}.create_advisory._advisory_yaml_path_from_merge_request",
-            return_value=None,
-        ),
-        pytest.raises(tekton.CheckStepError, match="does not contain"),
-    ):
-        create_advisory.create_advisory._commit_and_merge_new_advisory(
-            mock.Mock(),
-            creds,
-            tmp_path,
-            "data/2025/0001/advisory.yaml",
-            "feat",
-            "grp",
-            "parent-pr",
-            "task-run-1",
-            "https://access.redhat.com/errata",
-            {
-                "result": tmp_path / "r",
-                "advisory_url": tmp_path / "u",
-                "advisory_internal_url": tmp_path / "i",
-            },
-            advisory_type="RHSA",
-            advisory_name="2025:0001",
-            claim_commit_sha="claim-sha",
-            stderr_path=tmp_path / "e.log",
-            deadline=time.monotonic() + 100,
-        )
-
-
-def test_create_new_advisory_requires_type(
-    tmp_path: Path, creds: gitlab.GitLabCredentials
-) -> None:
-    """Require an advisory type before building customer-portal URLs."""
-    repo = tmp_path / "repo"
-    base = repo / "data" / "advisories" / "t"
-    base.mkdir(parents=True)
-    with (
-        mock.patch(
-            f"{TASK}.create_advisory._render_and_validate_advisory_yaml",
-            return_value="data/2025/0001/advisory.yaml",
-        ),
-        pytest.raises(ValueError, match="advisory type is required"),
-    ):
-        create_advisory.create_advisory._create_new_advisory(
-            gitlab_client=mock.Mock(),
-            credentials=creds,
-            repo_root=repo,
-            advisory_base=base,
-            merged={},
-            decoded={},
-            year="2025",
-            advisory_number_segment="0001",
-            portal_advisory_id="2025:0001",
-            ship_date="2025-01-01",
-            source_branch="feat",
-            url_prefix="https://access.redhat.com/errata",
-            work_dir=tmp_path / "work",
-            stderr_path=tmp_path / "e.log",
-            result_paths={
-                "result": tmp_path / "r",
-                "advisory_url": tmp_path / "u",
-                "advisory_internal_url": tmp_path / "i",
-            },
-            params={
-                "component_group": "g",
-                "internal_request_pr_name": "pr",
-                "task_run_name": "tr",
-            },
-            claim_commit_sha="sha",
-            claim_holder={},
             deadline=time.monotonic() + 100,
         )
 
@@ -4142,53 +3666,6 @@ def test_main_logs_recent_command_output(
     assert "workflow broke" in paths["RESULT_RESULT"].read_text(encoding="utf-8")
 
 
-def test_recover_after_timeout_returns_false_when_branch_gone(
-    tmp_path: Path,
-) -> None:
-    """Return False when published content is incomplete and the branch is gone."""
-    repo = tmp_path / "repo"
-    work = tmp_path / "work"
-    work.mkdir()
-    results = {
-        "result": tmp_path / "res",
-        "advisory_url": tmp_path / "url",
-        "advisory_internal_url": tmp_path / "internal",
-    }
-    with (
-        mock.patch(
-            f"{TASK}.create_advisory._is_claim_only_branch",
-            return_value=False,
-        ),
-        mock.patch(
-            f"{TASK}.create_advisory._sync_main_and_finish_if_published",
-            return_value=False,
-        ),
-        mock.patch(
-            f"{TASK}.create_advisory.git.remote_branch_exists",
-            return_value=False,
-        ),
-    ):
-        finished = create_advisory.create_advisory._recover_after_merge_request_wait_timeout(
-            gitlab_client=mock.Mock(),
-            credentials=mock.Mock(git_repo="https://gitlab.example.com/g/r.git"),
-            repo_root=repo,
-            work_dir=work,
-            decoded={"content": {"images": [{"x": 1}]}},
-            advisory_base=repo / "data" / "advisories" / "t",
-            content_list_path=".content.images",
-            content_type="image",
-            source_branch="konflux-advisory-t-abc",
-            component_group="g",
-            internal_request_pr_name="pr",
-            task_run_name="tr",
-            url_prefix="https://access.redhat.com/errata",
-            stderr_path=tmp_path / "e.log",
-            result_paths=results,
-            deadline=time.monotonic() + 100,
-        )
-    assert finished is False
-
-
 def test_claim_source_branch_reraises_when_remote_missing_after_push_failure(
     tmp_path: Path,
 ) -> None:
@@ -4205,8 +3682,8 @@ def test_claim_source_branch_reraises_when_remote_missing_after_push_failure(
             side_effect=subprocess.CalledProcessError(1, ["git", "push"]),
         ),
         mock.patch(
-            f"{TASK}.create_advisory.git.remote_branch_exists",
-            return_value=False,
+            f"{TASK}.create_advisory.git.remote_branch_sha",
+            return_value=None,
         ),
         pytest.raises(subprocess.CalledProcessError),
     ):
@@ -4269,10 +3746,14 @@ def test_run_create_advisory_raises_when_claim_and_recover_fail(
             return_value=(False, None),
         ),
         mock.patch(
-            f"{TASK}.create_advisory._recover_after_merge_request_wait_timeout",
+            f"{TASK}.create_advisory._recover_advisory_branch",
             return_value=False,
         ),
-        pytest.raises(tekton.CheckStepError, match="could not claim branch"),
+        mock.patch(
+            f"{TASK}.create_advisory.git.remote_branch_sha",
+            return_value="claim-tip",
+        ),
+        pytest.raises(tekton.CheckStepError, match="could not claim branch .*claim-tip"),
     ):
         create_advisory.create_advisory.run_create_advisory(
             advisory_secret=secret,
@@ -4343,6 +3824,7 @@ def test_finish_from_merged_passes_remaining_timeout(
         lambda: 50.0,
     )
     with (
+        mock.patch(f"{TASK}.create_advisory._approve_advisory_merge_request"),
         mock.patch(f"{TASK}.create_advisory.gitlab.push_merge_request_to_main") as push_merge,
         mock.patch(f"{TASK}.create_advisory.git.sync_to_origin_main"),
         mock.patch(
@@ -4351,6 +3833,7 @@ def test_finish_from_merged_passes_remaining_timeout(
         ),
     ):
         create_advisory.create_advisory._finish_from_merged_merge_request(
+            expected_sha="a" * 40,
             gitlab_client=client,
             credentials=creds,
             repo_root=tmp_path,
@@ -4360,8 +3843,6 @@ def test_finish_from_merged_passes_remaining_timeout(
             stderr_path=tmp_path / "e.log",
             result_paths=results,
             yaml_repo_path=yaml_repo_path,
-            advisory_type="RHSA",
-            advisory_name="2025:0042",
             deadline=90.0,
         )
     assert push_merge.call_args.kwargs["timeout_seconds"] == 40.0
@@ -4382,6 +3863,7 @@ def test_dropped_owned_train_requeue_failure_does_not_cancel_replacement(
         head_pipeline={"status": "success"},
         merge_when_pipeline_succeeds=False,
     )
+    mr.manager.get.return_value = _pinned_merge_request("feat", "a" * 40)
     mr.manager.get.return_value.state = "opened"
     elapsed = [0.0]
     attempt = gitlab.MergeTrainAttempt()
@@ -4419,6 +3901,8 @@ def test_dropped_owned_train_requeue_failure_does_not_cancel_replacement(
         pytest.raises(RuntimeError, match="may still merge after this task fails"),
     ):
         create_advisory.create_advisory._finish_from_merged_merge_request(
+            yaml_repo_path="data/t/2025/0042.yaml",
+            expected_sha="a" * 40,
             gitlab_client=mock.Mock(),
             credentials=creds,
             repo_root=tmp_path,
@@ -4465,3 +3949,195 @@ def test_ensure_advisory_number_unused_both_layouts(
             create_advisory.create_advisory._ensure_advisory_number_unused(
                 tmp_path, "2025", "0042", tmp_path / "listing", stderr_path=tmp_path / "e"
             )
+
+
+@pytest.mark.parametrize(
+    ("problem", "error"),
+    [
+        (None, None),
+        ("main_advanced", None),
+        ("deleted_branch", None),
+        ("claim_only", None),
+        ("extra_file", tekton.CheckStepError),
+        ("unrelated_file", tekton.CheckStepError),
+        ("wrong_path", tekton.CheckStepError),
+        ("wrong_content", tekton.CheckStepError),
+        ("metadata", tekton.CheckStepError),
+        ("name", tekton.CheckStepError),
+        ("date", tekton.CheckStepError),
+        ("live_id", tekton.CheckStepError),
+        ("fork", tekton.CheckStepError),
+        ("changed_branch", ValueError),
+    ],
+)
+def test_recovery_validates_before_approval(
+    tmp_path: Path,
+    creds: gitlab.GitLabCredentials,
+    monkeypatch: pytest.MonkeyPatch,
+    problem: str | None,
+    error: type[Exception] | None,
+) -> None:
+    """Approve and merge only the exact revision containing the intended advisory."""
+    task = create_advisory.create_advisory
+    path, sha, branch = "data/t/2025/0001.yaml", "a" * 40, "feat"
+    expected = {"metadata": {"name": "2025:0001", "ship_date": "2025-01-01T00:00:00Z"}}
+    actual = advisory_data.json_dict_to_yaml_text(expected)
+    actual = {
+        "metadata": "{}",
+        "name": actual.replace("2025:0001", "invalid"),
+        "date": actual.replace("2025-01-01", "2024-01-01"),
+        "wrong_content": actual + "unexpected: true\n",
+    }.get(problem, actual)
+    changed_path = {
+        "claim_only": None,
+        "wrong_path": "data/other/2025/0001.yaml",
+        "unrelated_file": "config.yaml",
+    }.get(problem, path)
+    merge_request = _pinned_merge_request(
+        branch, "b" * 40 if problem == "changed_branch" else sha
+    )
+    if problem == "fork":
+        merge_request.source_project_id = 2
+
+    approve, merge = mock.Mock(), mock.Mock()
+    monkeypatch.setattr(task, "_approve_advisory_merge_request", approve)
+    monkeypatch.setattr(task.gitlab, "push_merge_request_to_main", merge)
+    monkeypatch.setattr(
+        task.gitlab, "get_or_create_merge_request", mock.Mock(return_value=merge_request)
+    )
+    monkeypatch.setattr(task.gitlab, "merge_request_is_merged", lambda mr: True)
+    monkeypatch.setattr(task.git, "sync_to_origin_main", mock.Mock())
+    monkeypatch.setattr(task, "_write_success_results", mock.Mock())
+    monkeypatch.setattr(
+        task.git,
+        "remote_branch_sha",
+        mock.Mock(return_value=None if problem == "deleted_branch" else sha),
+    )
+    tracking = "refs/remotes/origin/main"
+    main_sha = "stale-main"
+
+    def fetch_main(*args: object, **kwargs: object) -> None:
+        nonlocal main_sha
+        if f"+refs/heads/main:{tracking}" in args:
+            main_sha = "refreshed-main"
+
+    fetch = mock.Mock(side_effect=fetch_main)
+    monkeypatch.setattr(task.git, "rev_parse", lambda *args, **kwargs: main_sha)
+    monkeypatch.setattr(task.git, "fetch", fetch)
+    monkeypatch.setattr(task.git, "show_file", mock.Mock(return_value=actual))
+    monkeypatch.setattr(
+        task.git,
+        "single_added_regular_file",
+        mock.Mock(
+            return_value=changed_path,
+            side_effect=ValueError("extra file") if problem == "extra_file" else None,
+        ),
+    )
+    monkeypatch.setattr(task, "_build_merged_advisory_with_signing_key", mock.Mock())
+    monkeypatch.setattr(task, "_render_advisory_document", mock.Mock(return_value=expected))
+
+    published = tmp_path / path
+    published.parent.mkdir(parents=True)
+    published.write_text("metadata: {name: '2025:0001'}\nspec: {type: RHSA}\n")
+    validate = partial(
+        task._validate_recovered_advisory,
+        repo_root=tmp_path,
+        advisory_base=tmp_path / "data/t",
+        work_dir=tmp_path,
+        decoded={"live_id": 2} if problem == "live_id" else {},
+        content_file=tmp_path / "content.json",
+        content_list_path=".content.images",
+        config_map_name="cm",
+        stderr_path=tmp_path / "stderr",
+    )
+    with pytest.raises(error) if error else nullcontext():
+        assert task._recover_advisory_branch(
+            finish_if_published=lambda: False,
+            merge_request=merge_request if problem == "main_advanced" else None,
+            validate_revision=validate,
+            gitlab_client=mock.Mock(),
+            credentials=creds,
+            repo_root=tmp_path,
+            source_branch=branch,
+            component_group="g",
+            internal_request_pr_name="pr",
+            task_run_name="tr",
+            url_prefix="https://example.com",
+            stderr_path=tmp_path / "stderr",
+            result_paths={},
+            deadline=time.monotonic() + 100,
+        ) is (problem in {None, "main_advanced"})
+    if problem == "deleted_branch":
+        fetch.assert_not_called()
+    else:
+        fetch.assert_called_once_with(
+            tmp_path,
+            "origin",
+            f"+refs/heads/main:{tracking}",
+            sha,
+            stderr_path=tmp_path / "stderr",
+            timeout=task._GIT_REMOTE_TIMEOUT_SECONDS,
+        )
+        assert task.git.single_added_regular_file.call_args.args[1] == "refreshed-main"
+    if problem not in {None, "main_advanced"}:
+        approve.assert_not_called()
+        merge.assert_not_called()
+    else:
+        assert (
+            approve.call_args.kwargs["expected_sha"]
+            == merge.call_args.kwargs["expected_sha"]
+            == sha
+        )
+
+
+def _pinned_merge_request(branch: str, sha: str) -> mock.Mock:
+    return mock.Mock(
+        state="opened",
+        sha=sha,
+        source_branch=branch,
+        target_branch="main",
+        project_id=1,
+        source_project_id=1,
+        target_project_id=1,
+    )
+
+
+@pytest.mark.parametrize("after_queue", [False, True])
+def test_changed_revision_cannot_be_approved_or_reported_merged(
+    tmp_path: Path,
+    creds: gitlab.GitLabCredentials,
+    after_queue: bool,
+) -> None:
+    """Reject a different SHA during approval or while checking a timed-out merge."""
+    task = create_advisory.create_advisory
+    mr = _pinned_merge_request("feat", "a" * 40)
+    fresh = _pinned_merge_request("feat", "b" * 40)
+    fresh.state = "merged" if after_queue else "opened"
+    mr.manager.get.return_value = fresh
+    approve = mock.patch.object(task, "_approve_advisory_merge_request")
+    with (
+        approve if after_queue else nullcontext(),
+        mock.patch.object(
+            task.gitlab, "push_merge_request_to_main", side_effect=TimeoutError
+        ) as merge,
+        mock.patch.object(task.gitlab, "cancel_merge_request_auto_merge") as cancel,
+        pytest.raises(
+            RuntimeError if after_queue else tekton.CheckStepError, match="revision changed"
+        ),
+    ):
+        task._finish_from_merged_merge_request(
+            yaml_repo_path="data/t/2025/0042.yaml",
+            gitlab_client=mock.Mock(),
+            credentials=creds,
+            repo_root=tmp_path,
+            merge_request=mr,
+            source_branch="feat",
+            url_prefix="https://example.com",
+            stderr_path=tmp_path / "stderr",
+            result_paths={},
+            deadline=time.monotonic() + 100,
+            expected_sha=mr.sha,
+        )
+    assert merge.called is after_queue
+    fresh.approve.assert_not_called()
+    cancel.assert_not_called()

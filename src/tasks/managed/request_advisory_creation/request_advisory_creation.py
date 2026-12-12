@@ -20,6 +20,7 @@ from release_service_utils.helpers import internal_request
 from release_service_utils.helpers import release_notes_purl
 from release_service_utils.helpers import tekton
 from release_service_utils.helpers.logger import logger
+from release_service_utils.helpers.redact import redact_secrets
 
 # params.environment accepts either spelling for non-production image/rpm releases.
 _STAGE_ENV_RE = re.compile(r"^(stage|staging)$")
@@ -231,9 +232,8 @@ def _write_task_results(
 
     result = str(results.get("result") or "").strip()
     if result != "Success":
-        logger.info("Advisory creation failed")
-        print(json.dumps(results))
-        msg = "advisory creation failed"
+        detail = redact_secrets(result) or "InternalRequest returned no result"
+        msg = f"advisory creation failed: {detail}"
         raise RuntimeError(msg)
 
     logger.info("Advisory created")

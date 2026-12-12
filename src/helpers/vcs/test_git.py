@@ -12,6 +12,22 @@ from . import git
 
 
 @pytest.mark.parametrize(
+    ("stderr", "is_transient"),
+    [
+        ("RPC failed; HTTP 502 curl 22", True),
+        ("The requested URL returned error: 502", True),
+        ("The requested URL returned error: 429", True),
+        ("The requested URL returned error: 403", False),
+        ("Updates were rejected because the remote contains work", False),
+    ],
+)
+def test_is_transient_git_error(stderr: str, is_transient: bool) -> None:
+    """Retry both Git HTTP diagnostic forms for transient statuses only."""
+    error = subprocess.CalledProcessError(1, ["git", "push"], stderr=stderr)
+    assert git.is_transient_git_error(error) is is_transient
+
+
+@pytest.mark.parametrize(
     ("url", "expected"),
     [
         ("https://gitlab.com/org/repo.git", "repo"),
@@ -71,6 +87,29 @@ def test_run_git_cmd_redacts_clone_failure_log(tmp_path: Path) -> None:
     assert "secret" not in text
     assert "oauth2:[REDACTED]@" in text
     assert "command exited with failure" in text
+
+
+@pytest.mark.parametrize("log_blocked", [False, True])
+def test_timed_out_git_command_logs_redacted_partial_stderr(
+    tmp_path: Path, log_blocked: bool
+) -> None:
+    """Preserve partial Git diagnostics without leaking credentials."""
+    log = tmp_path if log_blocked else tmp_path / "stderr"
+    timeout = subprocess.TimeoutExpired(
+        ["git", "push"], 30, stderr=b"fatal: https://oauth2:secret@gitlab.com/g/r.git\xff"
+    )
+    with (
+        mock.patch.object(git.subprocess, "run", side_effect=timeout),
+        pytest.raises(subprocess.TimeoutExpired) as caught,
+    ):
+        git._run_git_cmd(["git", "push"], stderr_path=log, timeout=30)
+    assert caught.value is timeout
+    if log_blocked:
+        return
+    contents = log.read_text(encoding="utf-8")
+    assert "fatal: https://oauth2:[REDACTED]@" in contents
+    assert "timed out" in contents
+    assert "secret" not in contents
 
 
 def test_run_git_cmd_success(tmp_path: Path) -> None:
@@ -190,17 +229,19 @@ def test_clone_appends_stderr(tmp_path: Path) -> None:
 def test_fetch(tmp_path: Path) -> None:
     """Fetch one or more refs from a remote."""
     with mock.patch.object(git, "_run_git_cmd") as run_cmd:
-        git.fetch(tmp_path, "origin", "main", "my-app")
+        git.fetch(tmp_path, "origin", "main", "my-app", timeout=30)
     assert run_cmd.call_args_list == [
         mock.call(
             ["git", "fetch", "origin", "main"],
             cwd=tmp_path,
             stderr_path=None,
+            timeout=30,
         ),
         mock.call(
             ["git", "fetch", "origin", "my-app"],
             cwd=tmp_path,
             stderr_path=None,
+            timeout=30,
         ),
     ]
 
@@ -217,6 +258,7 @@ def test_remote_branch_exists_true(tmp_path: Path) -> None:
         ["git", "ls-remote", "--heads", "origin", "refs/heads/feat"],
         cwd=tmp_path,
         stderr_path=None,
+        timeout=None,
     )
 
 
@@ -244,33 +286,33 @@ def test_remote_branch_exists_ignores_slash_qualified_leaf_match(
         ["git", "ls-remote", "--heads", "origin", "refs/heads/feat"],
         cwd=tmp_path,
         stderr_path=None,
+        timeout=None,
     )
 
 
-def test_remote_branch_sha_returns_none_for_slash_qualified_leaf_only(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("output", "expected_sha"),
+    [
+        ("", None),
+        ("abc123\trefs/heads/other/feat\n", None),
+        ("abc123\trefs/heads/feat\n", "abc123"),
+    ],
+)
+def test_remote_branch_sha_only_reads_exact_ref(
+    tmp_path: Path, output: str, expected_sha: str | None
 ) -> None:
-    """Return None when only other/<branch> exists; do not fetch the leaf."""
-    with (
-        mock.patch.object(
-            git,
-            "_run_git_cmd",
-            return_value=mock.MagicMock(stdout="abc123\trefs/heads/other/feat\n"),
-        ) as run_cmd,
-        mock.patch.object(git, "rev_parse") as rev_parse,
-    ):
-        out = git.remote_branch_sha(tmp_path, "feat", stderr_path=None)
-    assert out is None
-    rev_parse.assert_not_called()
-    assert run_cmd.call_count == 1
-    assert run_cmd.call_args.args[0] == [
-        "git",
-        "ls-remote",
-        "--heads",
-        "origin",
-        "refs/heads/feat",
-    ]
-    assert all("fetch" not in call.args[0] for call in run_cmd.call_args_list)
+    """Read the exact advertised SHA in one command without fetching objects."""
+    with mock.patch.object(
+        git, "_run_git_cmd", return_value=mock.Mock(stdout=output)
+    ) as run_cmd:
+        assert git.remote_branch_sha(tmp_path, "feat", timeout=30) == expected_sha
+
+    run_cmd.assert_called_once_with(
+        ["git", "ls-remote", "--heads", "origin", "refs/heads/feat"],
+        cwd=tmp_path,
+        stderr_path=None,
+        timeout=30,
+    )
 
 
 def test_checkout_existing_branch(tmp_path: Path) -> None:
@@ -397,12 +439,27 @@ def test_sync_to_origin_main_stops_after_transient_fetch_retries(tmp_path: Path)
 
 def test_push_new_branch_uses_create_only_lease(tmp_path: Path) -> None:
     """Create-only pushes use force-with-lease against an empty remote ref."""
-    with mock.patch.object(git, "_run_git_cmd") as run_cmd:
+    result = mock.Mock(stdout="*\tHEAD:refs/heads/feat\t[new branch]\n")
+    with mock.patch.object(git, "_run_git_cmd", return_value=result) as run_cmd:
         git.push_new_branch(tmp_path, "feat", stderr_path=None)
     run_cmd.assert_called_once()
     argv = run_cmd.call_args.args[0]
-    assert argv[:3] == ["git", "push", "--force-with-lease=refs/heads/feat:"]
+    assert argv[:4] == ["git", "push", "--porcelain", "--force-with-lease=refs/heads/feat:"]
     assert argv[-1] == "HEAD:refs/heads/feat"
+
+
+def test_push_new_branch_rejects_up_to_date_branch(tmp_path: Path) -> None:
+    """Reject a no-op push when the remote branch already points at HEAD."""
+    with (
+        mock.patch.object(
+            git,
+            "_run_git_cmd",
+            return_value=mock.Mock(stdout="=\tHEAD:refs/heads/feat\t[up to date]\n"),
+        ),
+        pytest.raises(subprocess.CalledProcessError) as caught,
+    ):
+        git.push_new_branch(tmp_path, "feat")
+    assert caught.value.stderr == "Git did not report creating refs/heads/feat"
 
 
 def test_rev_parse_returns_stdout(tmp_path: Path) -> None:
@@ -457,120 +514,6 @@ def test_is_ancestor_unexpected_exit_raises(tmp_path: Path) -> None:
     assert "Not a valid object name" in err_log.read_text(encoding="utf-8")
 
 
-def test_remote_branch_sha_returns_none_when_missing(tmp_path: Path) -> None:
-    """Return None when the remote branch does not exist."""
-    with mock.patch.object(git, "remote_branch_exists", return_value=False):
-        out = git.remote_branch_sha(tmp_path, "missing", stderr_path=None)
-    assert out is None
-
-
-def _git_config_identity(repo_dir: Path) -> None:
-    """Set author and committer identity for commits in *repo_dir*."""
-    subprocess.run(
-        ["git", "config", "user.name", "test"],
-        cwd=repo_dir,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "config", "user.email", "test@example.com"],
-        cwd=repo_dir,
-        check=True,
-        capture_output=True,
-    )
-
-
-def test_remote_branch_sha_fetches_untracked_branch(tmp_path: Path) -> None:
-    """Fetch an untracked remote branch into refs/remotes and return its SHA."""
-    bare = tmp_path / "remote.git"
-    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
-    origin = tmp_path / "origin"
-    subprocess.run(
-        ["git", "clone", str(bare), str(origin)],
-        check=True,
-        capture_output=True,
-    )
-    _git_config_identity(origin)
-    (origin / "file.txt").write_text("one\n", encoding="utf-8")
-    subprocess.run(["git", "add", "file.txt"], cwd=origin, check=True, capture_output=True)
-    subprocess.run(
-        ["git", "commit", "-m", "init"],
-        cwd=origin,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "branch", "-M", "main"],
-        cwd=origin,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "push", "-u", "origin", "main"],
-        cwd=origin,
-        check=True,
-        capture_output=True,
-    )
-
-    repo = tmp_path / "repo"
-    subprocess.run(
-        ["git", "clone", str(bare), str(repo)],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "checkout", "-b", "feat"],
-        cwd=origin,
-        check=True,
-        capture_output=True,
-    )
-    (origin / "file.txt").write_text("two\n", encoding="utf-8")
-    subprocess.run(
-        ["git", "commit", "-am", "feat"],
-        cwd=origin,
-        check=True,
-        capture_output=True,
-    )
-    first_sha = subprocess.check_output(
-        ["git", "rev-parse", "feat"],
-        cwd=origin,
-        text=True,
-    ).strip()
-    subprocess.run(
-        ["git", "push", "origin", "feat"],
-        cwd=origin,
-        check=True,
-        capture_output=True,
-    )
-
-    tracking_ref = repo / ".git" / "refs" / "remotes" / "origin" / "feat"
-    assert not tracking_ref.exists()
-    assert git.remote_branch_sha(repo, "feat") == first_sha
-    assert tracking_ref.exists()
-
-    (origin / "file.txt").write_text("three\n", encoding="utf-8")
-    subprocess.run(
-        ["git", "commit", "-am", "feat-2"],
-        cwd=origin,
-        check=True,
-        capture_output=True,
-    )
-    second_sha = subprocess.check_output(
-        ["git", "rev-parse", "feat"],
-        cwd=origin,
-        text=True,
-    ).strip()
-    subprocess.run(
-        ["git", "push", "origin", "feat"],
-        cwd=origin,
-        check=True,
-        capture_output=True,
-    )
-
-    assert git.remote_branch_sha(repo, "feat") == second_sha
-    assert second_sha != first_sha
-
-
 def test_push_force_branch(tmp_path: Path) -> None:
     """Force-push a named branch via the git CLI."""
     with mock.patch.object(git, "_run_git_cmd") as run_cmd:
@@ -579,6 +522,7 @@ def test_push_force_branch(tmp_path: Path) -> None:
         ["git", "push", "origin", "--force", "my-branch"],
         cwd=tmp_path,
         stderr_path=None,
+        timeout=None,
     )
 
 
@@ -590,6 +534,7 @@ def test_push_set_upstream(tmp_path: Path) -> None:
         ["git", "push", "-u", "origin", "release"],
         cwd=tmp_path,
         stderr_path=None,
+        timeout=None,
     )
 
 
@@ -960,3 +905,52 @@ def test_tree_has_directory_outside_sparse_checkout(tmp_path: Path, legacy: bool
     run("sparse-checkout", "set", "data/advisories/new", "data/new")
     assert not advisory.exists()
     assert git.tree_has_directory(tmp_path, "data/advisories") is legacy
+
+
+@pytest.mark.parametrize(
+    ("raw_diff", "expected_path"),
+    [
+        ("", None),
+        (":000000 100644 0000000 aaaaaaa A\0advisory.yaml\0", "advisory.yaml"),
+        (":000000 120000 0000000 aaaaaaa A\0link\0", None),
+        (":100644 100644 aaaaaaa bbbbbbb M\0config.yaml\0", None),
+        (
+            ":000000 100644 0000000 aaaaaaa A\0advisory.yaml\0"
+            ":100644 000000 bbbbbbb 0000000 D\0config.yaml\0",
+            None,
+        ),
+    ],
+)
+def test_single_added_regular_file(
+    tmp_path: Path, raw_diff: str, expected_path: str | None
+) -> None:
+    """Check every diff entry and reject symlinks, edits, or additional paths."""
+    with mock.patch.object(
+        git, "_run_git_cmd", return_value=mock.Mock(returncode=0, stdout=raw_diff)
+    ) as run_cmd:
+        if raw_diff and expected_path is None:
+            with pytest.raises(ValueError, match="one new regular file"):
+                git.single_added_regular_file(tmp_path, "base", "head")
+        else:
+            assert git.single_added_regular_file(tmp_path, "base", "head") == expected_path
+    assert run_cmd.call_args.args[0][-2:] == ["base...head", "--"]
+
+
+def test_single_added_regular_file_fetches_hidden_merge_base(tmp_path: Path) -> None:
+    """Recover the merge base when a depth-one clone cannot see it."""
+    with mock.patch.object(
+        git,
+        "_run_git_cmd",
+        side_effect=[
+            mock.Mock(returncode=1),
+            mock.Mock(stdout="true\n"),
+            mock.Mock(),
+            mock.Mock(stdout=":000000 100644 0000000 aaaaaaa A\0advisory.yaml\0"),
+        ],
+    ) as run_cmd:
+        assert (
+            git.single_added_regular_file(tmp_path, "origin/main", "head", fetch_timeout=30)
+            == "advisory.yaml"
+        )
+    assert run_cmd.call_args_list[2].args[0] == ["git", "fetch", "--unshallow", "origin"]
+    assert run_cmd.call_args_list[2].kwargs["timeout"] == 30
