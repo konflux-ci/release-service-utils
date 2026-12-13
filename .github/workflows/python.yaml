@@ -32,7 +32,7 @@ jobs:
       - name: Test get-image-architectures
         run: bash utils/tests/test_get_image_architectures
       - name: Black Lint
-        uses: psf/black@258e7dbf348bc23cb70b8cdf693481c04634ebcc  # stable
+        uses: psf/black@d90b523343f036139c25bec90a5f3cc13945b33f  # stable
       - name: Setup python environment for flake8 check
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
