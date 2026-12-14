@@ -87,13 +87,16 @@ def require_single_path_component(value: str) -> str:
     return value
 
 
-def resolve_path_under_base(base: Path, relative: str | Path) -> Path:
+def resolve_path_under_base(
+    base: Path, relative: str | Path, *, allow_symlinks: bool = True
+) -> Path:
     """Resolve *relative* under *base* and ensure the result stays inside *base*.
 
     Rejects absolute paths and ``..`` traversal after resolution. Typical use:
     Tekton passes a path relative to a data directory (e.g. charon env/config files).
+    With ``allow_symlinks=False``, treat filenames literally and reject links and ``..``.
     """
-    text = str(relative).strip()
+    text = str(relative).strip() if allow_symlinks else str(relative)
     if not text:
         raise ValueError(f"path must be relative to {base}: {relative!r}")
     rel = Path(text)
@@ -103,6 +106,8 @@ def resolve_path_under_base(base: Path, relative: str | Path) -> Path:
     candidate = (root / rel).resolve()
     if not candidate.is_relative_to(root):
         raise ValueError(f"path must stay under {base}: {relative!r}")
+    if not allow_symlinks and (not rel.parts or candidate != root / rel):
+        raise ValueError(f"path must not contain links or '..': {relative!r}")
     return candidate
 
 

@@ -5,12 +5,26 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from release_service_utils.helpers import file
+from release_service_utils.helpers import disk_image_utils, file
 
 
 def _is_truthy(value: Any) -> bool:
     """Return True for boolean ``True`` or the case-insensitive string ``"true"``."""
     return value is True or str(value).lower() == "true"
+
+
+def component_file_sources(component: dict[str, Any]) -> list[str]:
+    """Return mapped payload sources in release order, falling back only for disk images."""
+    files = component.get("files")
+    if not files and disk_image_utils.is_disk_image_component(component):
+        files = (component.get("staged") or {}).get("files")
+    sources = []
+    for entry in files or []:
+        source = entry.get("source") if isinstance(entry, dict) else None
+        if not isinstance(source, str) or not source:
+            raise ValueError(f"Missing files[].source in mapping entry {entry!r}")
+        sources.append(source)
+    return sources
 
 
 def first_component(snapshot_path: Path) -> dict[str, str]:

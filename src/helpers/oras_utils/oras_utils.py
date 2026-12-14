@@ -12,9 +12,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from release_service_utils.helpers import file
-from release_service_utils.helpers import oci_auth
-from release_service_utils.helpers import subprocess_cmd
+from release_service_utils.helpers import file, oci_auth, skopeo, snapshot, subprocess_cmd
 from release_service_utils.helpers.redact import redact_secrets
 from release_service_utils.helpers.subprocess_cmd import run_cmd
 
@@ -124,9 +122,7 @@ def copy_all_flat_artifact_files(manifest: dict, image_dir: Path, dest: Path) ->
         digest = layer.get("digest", "")
         if not digest:
             continue
-        normalized = title.lstrip("/")
-        while normalized.startswith("./"):
-            normalized = normalized[2:]
+        normalized = _normalize_member_name(title)
         if not normalized or ".." in normalized.split("/"):
             raise RuntimeError(f"ORAS blob has unsafe title: {title}")
         target = (dest / normalized).resolve()
@@ -147,6 +143,49 @@ def copy_all_layered_image_files(manifest: dict, image_dir: Path, dest: Path) ->
             continue
         with tarfile.open(str(layer_path)) as tf:
             safe_extract_archive(tf, dest, layer_path.name)
+
+
+def extract_component_files(component: dict, destination: Path) -> list[str]:
+    """Stage the complete signing payload by basename in a new directory.
+
+    Only an unmapped flat artifact may supply its own selection (its titled blobs).
+    Reserve detached signature names in the same output namespace as the originals.
+    """
+    sources = snapshot.component_file_sources(component)
+    with tempfile.TemporaryDirectory() as tmp:
+        image_dir = Path(tmp)
+        skopeo.copy(component["containerImage"], image_dir, authenticated=True, check=True)
+        manifest = file.load_json_dict(image_dir / "manifest.json")
+        blobs = _flat_artifact_blobs(manifest)
+        if not sources:
+            if blobs is None:
+                raise ValueError("Layered image requires a mapped files[].source selection")
+            sources = [str(title) for title in blobs]
+            if not sources:
+                raise ValueError("No titled payload files in flat artifact")
+
+        targets: dict[Path, Path] = {}
+        reserved: set[str] = set()
+        for source in sources:
+            path = Path(safe_relative_path(source))
+            if not path.parts or "\0" in source:
+                raise ValueError(f"Expected a mapped file path: {source!r}")
+            name = path.name
+            signature = f"{name}.sig"
+            if name in reserved or signature in reserved:
+                raise ValueError(f"Conflicting output name for mapped source {source!r}")
+            reserved.update((name, signature))
+            targets[path] = destination / name
+
+        destination.mkdir(parents=True)
+        if blobs is None:
+            _copy_mapped_layers(manifest, image_dir, targets)
+        else:
+            _copy_mapped_blobs(blobs, image_dir, targets)
+        for source, target in targets.items():
+            if not target.is_file():
+                raise ValueError(f"Missing or non-regular mapped source: /{source}")
+        return [target.name for target in targets.values()]
 
 
 def oras_login(registry: str, username: str, password: str) -> None:
@@ -316,13 +355,101 @@ def _copy_layered_image_files(
                     continue
                 if member.isdev():
                     continue
-                extracted = tf.extractfile(member)
-                if extracted is None:
+                _copy_tar_member(tf, member, destination / name)
+
+
+def _flat_artifact_blobs(manifest: dict) -> dict[Path, list[str]] | None:
+    """Index titled blobs in manifest order, or return None for a layered image."""
+    if manifest.get("config", {}).get("mediaType") != FLAT_ARTIFACT_CONFIG_MEDIA_TYPE:
+        return None
+    blobs: dict[Path, list[str]] = {}
+    for layer in manifest.get("layers", []):
+        title = (layer.get("annotations") or {}).get("org.opencontainers.image.title")
+        if title:
+            blobs.setdefault(Path(title.lstrip("/")), []).append(layer["digest"])
+    return blobs
+
+
+def _blob_path(image_dir: Path, digest: str) -> Path:
+    return file.resolve_path_under_base(
+        image_dir, digest.removeprefix("sha256:"), allow_symlinks=False
+    )
+
+
+def _copy_tar_member(archive: tarfile.TarFile, member: tarfile.TarInfo, target: Path) -> None:
+    """Stream an already selected tar entry to disk without unpacking its contents."""
+    data = archive.extractfile(member)
+    if data is not None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with data, target.open("wb") as out:
+            shutil.copyfileobj(data, out)
+
+
+def _copy_mapped_blobs(
+    blobs: dict[Path, list[str]], image_dir: Path, targets: dict[Path, Path]
+) -> None:
+    by_basename: dict[str, list[Path]] = {}
+    for title in blobs:
+        if ".." not in title.parts:
+            by_basename.setdefault(title.name, []).append(title)
+
+    for source, target in targets.items():
+        title = source
+        if title not in blobs:
+            candidates = by_basename.get(source.name, [])
+            if not candidates:
+                continue
+            if len(candidates) != 1:
+                raise ValueError(f"Ambiguous ORAS blob title for /{source}")
+            title = candidates[0]
+            if title.parent != Path(".") and source.parent != Path("."):
+                continue  # Two different qualified paths are not a basename-only title.
+        if len(blobs[title]) != 1:
+            raise ValueError(f"Duplicate ORAS blob title {title} for /{source}")
+        blob = _blob_path(image_dir, blobs[title][0])
+        if blob.is_file():
+            shutil.copyfile(blob, target)
+
+
+def _copy_mapped_layers(manifest: dict, image_dir: Path, targets: dict[Path, Path]) -> None:
+    """Resolve only requested paths, newest layer first, without materializing a rootfs."""
+    pending = set(targets)
+    chains = {path: (path, *path.parents) for path in pending}
+    relevant = {p for chain in chains.values() for p in chain}
+    for layer in reversed(manifest.get("layers", [])):
+        if not pending:
+            break
+        with tarfile.open(_blob_path(image_dir, layer["digest"])) as archive:
+            entries: dict[Path, tarfile.TarInfo] = {}
+            directories: set[Path] = set()
+            whiteouts: set[Path] = set()
+            for member in archive:
+                path = Path(member.name.lstrip("/"))
+                if ".." in path.parts:
                     continue
-                dest = destination / name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                with dest.open("wb") as out_f:
-                    shutil.copyfileobj(extracted, out_f)
+                # An implicit directory also supersedes a lower regular file.
+                directories.update(p for p in path.parents if p in pending)
+                if path.name == _WHITEOUT_OPAQUE_MARKER:
+                    whiteouts.add(path.parent)
+                elif path.name.startswith(_WHITEOUT_PREFIX):
+                    whiteouts.add(path.parent / path.name[len(_WHITEOUT_PREFIX) :])
+                elif path in relevant:
+                    entries[path] = member
+
+            # A backwards seek in a compressed layer re-inflates it from the start.
+            for source in sorted(
+                pending, key=lambda p: entries[p].offset if p in entries else -1
+            ):
+                member = entries.get(source)
+                blocked = source in directories or any(
+                    p in entries and not entries[p].isdir() for p in source.parents
+                )
+                # Whiteouts hide *lower* entries, not adds in this same layer.
+                if not blocked and member is None and whiteouts.isdisjoint(chains[source]):
+                    continue
+                pending.remove(source)
+                if not blocked and member is not None and member.isreg():
+                    _copy_tar_member(archive, member, targets[source])
 
 
 def oras_manifest_fetch(

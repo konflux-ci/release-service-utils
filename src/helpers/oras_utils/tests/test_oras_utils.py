@@ -1030,3 +1030,138 @@ def test_copy_all_layered_image_files_skips_missing_layer(
     dest.mkdir()
     oras_utils.copy_all_layered_image_files(manifest, image_dir, dest)
     assert list(dest.iterdir()) == []
+
+
+def _serve_flat_image(monkeypatch: pytest.MonkeyPatch, titles: list[str | None]) -> None:
+    def copy(image: str, dest: Path, **kwargs: object) -> None:
+        layers = []
+        for i, title in enumerate(titles):
+            (dest / str(i)).write_bytes(f"blob {i}".encode())
+            layers.append(
+                {
+                    "digest": f"sha256:{i}",
+                    "annotations": {"org.opencontainers.image.title": title},
+                }
+            )
+        manifest = {
+            "config": {"mediaType": oras_utils.FLAT_ARTIFACT_CONFIG_MEDIA_TYPE},
+            "layers": layers,
+        }
+        (dest / "manifest.json").write_text(json.dumps(manifest))
+
+    monkeypatch.setattr(_oras_utils.skopeo, "copy", copy)
+
+
+@pytest.mark.parametrize(
+    ("sources", "expected"),
+    [
+        (["/releases/tool", "/releases/notes"], {"tool": b"blob 0", "notes": b"blob 1"}),
+        ([], {"tool": b"blob 0", "notes": b"blob 1", "other": b"blob 2"}),
+    ],
+)
+def test_flat_signing_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sources: list[str], expected: dict
+) -> None:
+    """Select exact or basename-only titles; take all titled blobs only when unmapped."""
+    _serve_flat_image(monkeypatch, ["./releases/tool", "notes", "/other", None])
+    component = {"containerImage": "image", "files": [{"source": s} for s in sources]}
+    dest = tmp_path / "payload"
+    names = oras_utils.extract_component_files(component, dest)
+    assert names == list(expected)
+    assert {p.name: p.read_bytes() for p in dest.iterdir()} == expected
+
+
+@pytest.mark.parametrize(
+    ("titles", "sources", "error"),
+    [
+        (["a/tool", "b/tool"], ["tool"], "Ambiguous"),
+        (["./tool", "tool"], ["tool"], "Duplicate"),
+        (["b/tool"], ["a/tool"], "/a/tool"),
+        (["one", "one.sig"], [], "Conflicting"),
+        (["../unsafe"], [], r"\.\."),
+        (["valid"], ["missing"], "/missing"),
+    ],
+)
+def test_flat_signing_rejects_invalid_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    titles: list[str],
+    sources: list[str],
+    error: str,
+) -> None:
+    """Never guess between ambiguous titles, escape the root or publish a partial selection."""
+    _serve_flat_image(monkeypatch, titles)
+    component = {"containerImage": "image", "files": [{"source": s} for s in sources]}
+    with pytest.raises(ValueError, match=error):
+        oras_utils.extract_component_files(component, tmp_path / "payload")
+
+
+def test_flat_exact_title_disambiguates_basename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Use the mapped full title even when other blobs share its basename."""
+    _serve_flat_image(monkeypatch, ["one/tool", "two/tool"])
+    component = {"containerImage": "image", "files": [{"source": "/./two//tool"}]}
+    dest = tmp_path / "payload"
+    oras_utils.extract_component_files(component, dest)
+    assert {p.name: p.read_bytes() for p in dest.iterdir()} == {"tool": b"blob 1"}
+
+
+@pytest.mark.parametrize(
+    ("replacement", "kind"),
+    [
+        ("releases/disk", tarfile.SYMTYPE),
+        ("releases/disk", tarfile.LNKTYPE),
+        ("releases/disk", tarfile.DIRTYPE),
+        ("releases/disk", tarfile.FIFOTYPE),
+        ("releases", tarfile.SYMTYPE),
+        ("releases/disk/child", tarfile.REGTYPE),
+        ("releases/.wh.disk", tarfile.REGTYPE),
+        (".wh.releases", tarfile.REGTYPE),
+        ("releases/.wh..wh..opq", tarfile.REGTYPE),
+    ],
+)
+def test_signing_rejects_hidden_lower_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: str, kind: bytes
+) -> None:
+    """Do not release stale bytes when an upper layer removes or changes a mapped path."""
+
+    def copy(image: str, dest: Path, **kwargs: object) -> None:
+        (dest / "base").write_bytes(_tar_layer_bytes("releases/disk", b"stale"))
+        with tarfile.open(dest / "upper", "w") as layer:
+            entry = tarfile.TarInfo(replacement)
+            entry.type = kind
+            if entry.issym() or entry.islnk():
+                entry.linkname = "elsewhere"
+            layer.addfile(entry)
+        (dest / "manifest.json").write_text(
+            json.dumps({"layers": [{"digest": "sha256:base"}, {"digest": "sha256:upper"}]})
+        )
+
+    monkeypatch.setattr(_oras_utils.skopeo, "copy", copy)
+    component = {"containerImage": "image", "files": [{"source": "/releases/disk"}]}
+    with pytest.raises(ValueError, match="/releases/disk"):
+        oras_utils.extract_component_files(component, tmp_path / "payload")
+
+
+def test_whiteout_only_hides_lower_layers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the same layer's replacement even if an opaque marker follows it in the tar."""
+
+    def copy(image: str, dest: Path, **kwargs: object) -> None:
+        with tarfile.open(dest / "upper", "w") as layer:
+            entry = tarfile.TarInfo("releases/tool")
+            entry.size = 3
+            layer.addfile(entry, io.BytesIO(b"new"))
+            layer.addfile(tarfile.TarInfo("releases/.wh..wh..opq"))
+        (dest / "base").write_bytes(_tar_layer_bytes("releases/tool", b"old"))
+        (dest / "manifest.json").write_text(
+            json.dumps({"layers": [{"digest": "sha256:base"}, {"digest": "sha256:upper"}]})
+        )
+
+    monkeypatch.setattr(_oras_utils.skopeo, "copy", copy)
+    component = {"containerImage": "image", "files": [{"source": "/releases/tool"}]}
+    dest = tmp_path / "payload"
+    oras_utils.extract_component_files(component, dest)
+    assert (dest / "tool").read_bytes() == b"new"
