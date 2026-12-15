@@ -21,6 +21,7 @@ from release_service_utils.helpers import (
     authentication,
     file,
     retry,
+    retry_safety,
     subprocess_cmd,
     tekton,
 )
@@ -166,6 +167,7 @@ def _sign_artifact(
     rekor_url: str | None,
     aws_env: dict[str, str],
     max_attempts: int,
+    retry_safety_recorder: retry_safety.RetrySafetyRecorder,
 ) -> None:
     """Create a signed PEP 740 attestation for a single wheel or sdist."""
     logger.info("Processing: %s (SHA256: %s)", wheel.name, file.sha256(wheel))
@@ -178,6 +180,12 @@ def _sign_artifact(
     dsse_file = file.make_tempfile_path(f"{wheel.name}.dsse.")
 
     try:
+        # Only the Rekor-enabled invocation writes to a transparency log.
+        if rekor_url:
+            retry_safety_recorder.mark_unsafe_operation_started(
+                "Started publishing Python artifact attestation to Rekor",
+                details={"artifact": wheel.name},
+            )
         _run_cosign(
             wheel,
             predicate_file,
@@ -187,6 +195,12 @@ def _sign_artifact(
             aws_env,
             max_attempts,
         )
+
+        if rekor_url:
+            retry_safety_recorder.mark_unsafe_operation_completed(
+                "Published Python artifact attestation to Rekor",
+                details={"artifact": wheel.name},
+            )
 
         dsse = file.load_json_dict(dsse_file)
         pep740 = convert_dsse_to_pep740(dsse)
@@ -211,6 +225,7 @@ def run(
     result_path: Path,
 ) -> None:
     """Sign all wheels and sdists and write PEP 740 attestations."""
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
     wheels_dir = file.resolve_path_under_base(data_dir, files_dir)
     if not wheels_dir.is_dir():
         raise FileNotFoundError(f"Files directory does not exist: {wheels_dir}")
@@ -254,6 +269,7 @@ def run(
                 rekor_url,
                 aws_env,
                 max_attempts,
+                retry_safety_recorder,
             )
             att_count += 1
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ import requests
 from release_service_utils.helpers import advisory_data
 from release_service_utils.helpers import file
 from release_service_utils.helpers import http_client
+from release_service_utils.helpers import retry_safety
 from release_service_utils.helpers import tekton
 from release_service_utils.helpers.jira import (
     SUPPORTED_JIRA_SERVER,
@@ -90,11 +92,29 @@ def close_issue_with_comment(
     comment: str,
 ) -> None:
     """Transition the issue to Closed and add *comment*."""
+    retry_safety_recorder = retry_safety.shared_recorder(os.environ.get("RESULT_RETRY_SAFETY"))
     payload = {
         "transition": {"id": transition_id},
         "update": {"comment": [{"add": {"body": comment}}]},
     }
-    jira_post_json(session, f"{issue_url}/transitions", auth, payload)
+    retry_safety_recorder.mark_unsafe_operation_started(
+        "Started closing Jira issue",
+    )
+    try:
+        jira_post_json(session, f"{issue_url}/transitions", auth, payload)
+    except requests.RequestException as exc:
+        status_code = exc.response.status_code if exc.response is not None else None
+        if status_code is not None and 400 <= status_code < 500:
+            retry_safety_recorder.mark_unsafe_operation_not_performed(
+                "Jira issue close request was rejected",
+            )
+        else:
+            retry_safety_recorder.mark_unsafe_operation_completed(
+                "Jira issue close request may have completed",
+            )
+        raise
+
+    retry_safety_recorder.mark_unsafe_operation_completed("Closed Jira issue")
 
 
 def add_issue_comment(
@@ -178,7 +198,13 @@ def process_fixed_issue(
             )
             closing_failed = True
         else:
-            close_issue_with_comment(session, issue_url, auth, transition_id, comment)
+            close_issue_with_comment(
+                session,
+                issue_url,
+                auth,
+                transition_id,
+                comment,
+            )
     except requests.RequestException as exc:
         logger.warning(
             "Warning: failed to close issue %s. Will try to add a comment " "instead. %s",

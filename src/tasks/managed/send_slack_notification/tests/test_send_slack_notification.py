@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 import requests
 from get_resource import ResourceFetchError
+from release_service_utils.helpers import retry_safety
 from release_service_utils.tasks.managed.send_slack_notification import (
     ReleaseMetadata,
     build_message,
@@ -26,12 +27,6 @@ RESOURCE_GETTER = f"{TASK}.get_resource_dict"
 SCRIPT_PATH = Path(send_slack_notification.__file__)
 
 KONFLUX_UI = "https://konflux-ui.example.com/ns"
-
-
-def _status_rich_text_elements(parsed_message: dict) -> list[dict]:
-    """Return rich_text_section elements from the status block in *parsed_message*."""
-    status_block = parsed_message["blocks"][4]
-    return status_block["elements"][0]["elements"]
 
 
 def _mock_post_response() -> MagicMock:
@@ -148,6 +143,45 @@ def test_run_posts_the_message_from_the_mounted_secret(tmp_path: Path) -> None:
     assert post.call_args.kwargs["data"] == b'{"text":"hello"}'
 
 
+@pytest.mark.parametrize("post_fails", [False, True])
+def test_run_records_retry_safety_around_the_post(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    post_fails: bool,
+) -> None:
+    """Mark the send as the unsafe operation, in progress when it raises.
+
+    The retry-safety result is what tells the Release service whether a failed
+    task may be retried, so the webhook POST must be recorded around it. The
+    webhook URL itself must never appear in the result.
+    """
+    secret_mount = tmp_path / "secrets"
+    secret_mount.mkdir()
+    (secret_mount / "my-team").write_text("ABCDEF", encoding="utf-8")
+    result_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(result_path))
+
+    meta = ReleaseMetadata("origin-tenant", "target-tenant", "my-release", "my-plr")
+    message = build_slack_message(meta, "my-app", "http://release", "http://logs", "Succeeded")
+
+    with mock.patch(
+        f"{TASK}.post_slack_webhook",
+        side_effect=requests.ReadTimeout("response lost") if post_fails else None,
+    ) as post:
+        if post_fails:
+            with pytest.raises(requests.ReadTimeout, match="response lost"):
+                send_slack_notification.run(message, "my-team", secret_mount)
+        else:
+            send_slack_notification.run(message, "my-team", secret_mount)
+
+    post.assert_called_once()
+    report = retry_safety.load_result(result_path)
+    assert not report.is_safe_to_retry
+    assert report.unsafe_operation_in_progress == post_fails
+    assert report.unsafe_operations_completed == (0 if post_fails else 1)
+    assert "ABCDEF" not in result_path.read_text(encoding="utf-8")
+
+
 def test_post_slack_webhook_propagates_request_errors() -> None:
     """Let connection errors propagate; main() is what must not fail."""
     with (
@@ -260,25 +294,27 @@ def test_build_urls_omits_the_logs_link_without_a_pipeline_run() -> None:
 
 
 def test_build_slack_message_contains_release_info() -> None:
-    """Name the release and carry both links in the Block Kit payload."""
+    """Name the release and carry both links in the message."""
     meta = ReleaseMetadata("origin-tenant", "target-tenant", "my-release", "my-plr")
 
-    rendered = build_slack_message(meta, "my-app", "http://release", "http://logs", "Failed")
+    text = json.loads(
+        build_slack_message(meta, "my-app", "http://release", "http://logs", "Failed")
+    )["text"]
 
-    assert "origin-tenant/my-app/my-release" in rendered
-    assert "<http://release|Release Details>" in rendered
-    assert "<http://logs|Release PipelineRun Logs>" in rendered
+    assert "origin-tenant/my-app/my-release" in text
+    assert "<http://release|Release Details>" in text
+    assert "<http://logs|Release PipelineRun Logs>" in text
 
 
 def test_build_slack_message_omits_the_link_that_does_not_resolve() -> None:
     """Still notify with whichever link could be built."""
     meta = ReleaseMetadata("origin-tenant", "target-tenant", "my-release", "")
 
-    rendered = build_slack_message(meta, "", "", "http://logs", "Failed")
+    text = json.loads(build_slack_message(meta, "", "", "http://logs", "Failed"))["text"]
 
-    assert "origin-tenant/my-release" in rendered
-    assert "Release Details" not in rendered
-    assert "<http://logs|Release PipelineRun Logs>" in rendered
+    assert "origin-tenant/my-release" in text
+    assert "Release Details" not in text
+    assert "<http://logs|Release PipelineRun Logs>" in text
 
 
 @pytest.mark.parametrize(
@@ -293,11 +329,10 @@ def test_build_slack_message_colours_the_status(tasks_status: str, circle: str) 
     """Show the aggregate task status with the emoji that matches it."""
     meta = ReleaseMetadata("origin-tenant", "target-tenant", "my-release", "my-plr")
 
-    parsed = json.loads(build_slack_message(meta, "my-app", "", "", tasks_status))
+    text = json.loads(build_slack_message(meta, "my-app", "", "", tasks_status))["text"]
 
-    elements = _status_rich_text_elements(parsed)
-    assert elements[0]["name"] == circle
-    assert elements[2]["text"] == f" {tasks_status} "
+    assert f":{circle}:" in text
+    assert f"*{tasks_status}*" in text
 
 
 def test_build_message_reads_the_release_and_the_release_plan() -> None:
@@ -363,11 +398,11 @@ def test_main_builds_and_sends_the_message(
         assert send_slack_notification.main() == 0
 
     parsed = json.loads(post.call_args.kwargs["data"].decode())
-    elements = _status_rich_text_elements(parsed)
+    text = parsed["text"]
     # TASKSSTATUS is stripped, so the trailing newline does not break the mapping.
-    assert elements[0]["name"] == "red_circle"
-    assert elements[2]["text"] == " Failed "
-    assert "origin-tenant/my-app/my-release" in json.dumps(parsed)
+    assert ":red_circle:" in text
+    assert "*Failed*" in text
+    assert "origin-tenant/my-app/my-release" in text
 
 
 def test_main_never_fails_the_pipeline_run(

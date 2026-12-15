@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from release_service_utils.helpers import internal_request
+from release_service_utils.helpers import internal_request, retry_safety
 from release_service_utils.tasks.managed.sign_and_push_to_internal_oci import (
     extract_origin,
     main,
@@ -149,8 +149,12 @@ def test_run_success(
     intention: str | None,
     quay_url_override: str | None,
     quay_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Submit the signing request with default or custom Quay URLs and staged filenames."""
+    retry_safety_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
     data = {} if intention is None else {"intention": intention}
     data_file = workflow_args["data_dir"] / workflow_args["data_path"]
     data_file.write_text(json.dumps(data), encoding="utf-8")
@@ -213,6 +217,10 @@ def test_run_success(
         "artifacts": ["app.dmg", "app.exe", "app.zip"]
     }
     assert not (results_dir / "push-artifacts-results.json").exists()
+    report = retry_safety.load_result(retry_safety_path)
+    assert not report.is_safe_to_retry
+    assert not report.unsafe_operation_in_progress
+    assert report.unsafe_operations_completed == 1
 
 
 @pytest.mark.parametrize("path_arg", ["snapshot_path", "data_path", "rpa_path"])
@@ -257,8 +265,12 @@ def test_run_request_wait_failure(
     workflow_args: dict[str, Any],
     request_mocks: tuple[MagicMock, MagicMock],
     exit_code: int,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    """Chain request failures and timeouts without fetching incomplete results."""
+    """Record failed or timed out signing requests as unsafe to retry."""
+    retry_safety_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
     create, fetch_results = request_mocks
     error = internal_request.InternalRequestWaitError("request did not succeed", exit_code)
     create.side_effect = error
@@ -268,6 +280,10 @@ def test_run_request_wait_failure(
 
     assert exc_info.value.__cause__ is error
     fetch_results.assert_not_called()
+    report = retry_safety.load_result(retry_safety_path)
+    assert not report.is_safe_to_retry
+    assert report.unsafe_operation_in_progress
+    assert report.unsafe_operations_completed == 0
 
 
 @pytest.mark.parametrize("operation", ["create", "fetch_results"])
@@ -297,8 +313,12 @@ def test_run_unsuccessful_result(
     workflow_args: dict[str, Any],
     request_mocks: tuple[MagicMock, MagicMock],
     results: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Reject unsuccessful or absent pipeline results after the request completes."""
+    retry_safety_path = tmp_path / "retry-safety"
+    monkeypatch.setenv("RESULT_RETRY_SAFETY", str(retry_safety_path))
     _, fetch_results = request_mocks
     fetch_results.return_value = results
 
@@ -306,6 +326,10 @@ def test_run_unsuccessful_result(
         run(**workflow_args)
 
     fetch_results.assert_called_once_with("sign-request-123")
+    report = retry_safety.load_result(retry_safety_path)
+    assert not report.is_safe_to_retry
+    assert not report.unsafe_operation_in_progress
+    assert report.unsafe_operations_completed == 1
 
 
 @pytest.mark.parametrize(

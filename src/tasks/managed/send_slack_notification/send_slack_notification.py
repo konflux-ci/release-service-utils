@@ -18,6 +18,7 @@ from typing import Any, NamedTuple
 import requests
 from get_resource import get_resource_dict
 from release_service_utils.helpers import file, kubectl
+from release_service_utils.helpers import retry_safety
 from release_service_utils.helpers.logger import logger
 
 DEFAULT_SECRET_MOUNT = "/etc/secrets"
@@ -110,7 +111,7 @@ def build_slack_message(
     release_plr_url: str,
     tasks_status: str,
 ) -> str:
-    """Build a Slack Block Kit JSON message string.
+    """Build a Slack mrkdwn message as a JSON string.
 
     Segments and links whose inputs are unknown are omitted, so a partially
     published Release status still notifies with whatever can be built.
@@ -118,69 +119,19 @@ def build_slack_message(
     release_identifier = "/".join(
         part for part in (meta.origin_namespace, application, meta.release_name) if part
     )
-    blocks: list[dict[str, Any]] = [
-        {
-            "type": "header",
-            "text": {
-                "type": "plain_text",
-                "text": "RHTAP Release Service\n",
-                "emoji": True,
-            },
-        },
-        {"type": "divider"},
-        {
-            "type": "rich_text",
-            "elements": [
-                {
-                    "type": "rich_text_section",
-                    "elements": [
-                        {
-                            "type": "text",
-                            "text": "Release ",
-                            "style": {"bold": True},
-                        },
-                        {"type": "text", "text": release_identifier},
-                    ],
-                }
-            ],
-        },
-        {"type": "divider"},
-        {
-            "type": "rich_text",
-            "elements": [
-                {
-                    "type": "rich_text_section",
-                    "elements": [
-                        {
-                            "type": "emoji",
-                            "name": CIRCLES.get(tasks_status, DEFAULT_CIRCLE),
-                        },
-                        {"type": "text", "text": " "},
-                        {
-                            "type": "text",
-                            "text": f" {tasks_status} ",
-                            "style": {"bold": True},
-                        },
-                    ],
-                }
-            ],
-        },
-    ]
-
-    sections = [
-        {"type": "section", "text": {"type": "mrkdwn", "text": f"<{url}|{label}>"}}
+    circle = CIRCLES.get(tasks_status, DEFAULT_CIRCLE)
+    lines = [f":{circle}: Release *{release_identifier}* — *{tasks_status}*"]
+    links = [
+        f"<{url}|{label}>"
         for url, label in (
             (release_url, "Release Details"),
             (release_plr_url, "Release PipelineRun Logs"),
         )
         if url
     ]
-    if sections:
-        blocks.append({"type": "divider"})
-        blocks += sections
-
-    blocks.append({"type": "divider"})
-    return json.dumps({"blocks": blocks})
+    if links:
+        lines.append(" · ".join(links))
+    return json.dumps({"text": "\n".join(lines)})
 
 
 def _fetch(kind: str, reference: str) -> dict[str, Any]:
@@ -234,6 +185,8 @@ def post_slack_webhook(webhook_url: str, message_body: str) -> None:
 
 def run(message: str, key_name: str, secret_mount: Path) -> None:
     """Send *message* to Slack when the configured Secret key is present."""
+    retry_safety_recorder = retry_safety.RetrySafetyRecorder.from_env()
+
     if not key_name:
         logger.info(
             "No secret key name provided via"
@@ -263,7 +216,9 @@ def run(message: str, key_name: str, secret_mount: Path) -> None:
     webhook_url = secret_path.read_text(encoding="utf-8").strip()
 
     logger.info("Posting Slack notification via webhook")
+    retry_safety_recorder.mark_unsafe_operation_started("Started sending Slack notification")
     post_slack_webhook(webhook_url, message)
+    retry_safety_recorder.mark_unsafe_operation_completed("Sent Slack notification")
 
 
 def main() -> int:
@@ -284,7 +239,7 @@ def main() -> int:
             os.environ.get("KEYNAME", ""),
             file.path_from_env_variable("SECRET_MOUNT", DEFAULT_SECRET_MOUNT),
         )
-    except Exception:  # noqa: BLE001 - a notification must not fail a release
+    except Exception:  # noqa: BLE001 - a notification must never fail a release
         logger.exception("Sending the Slack notification failed. The release is unaffected.")
     return 0
 
