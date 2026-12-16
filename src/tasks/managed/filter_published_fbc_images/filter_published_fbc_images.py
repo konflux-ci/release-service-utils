@@ -78,7 +78,7 @@ def fbc_target_index(data: dict[str, Any]) -> str:
 def extract_component_ocp_version(component: dict[str, Any]) -> str:
     """Inspect *component* and return its validated OCP version.
 
-    Prefer ``com.redhat.fbc.openshift.version``; when several versions are
+    Prefer ``dev.konflux-ci.fbc.openshift.versions``; when several versions are
     listed, use the first. Fall back to the base-image annotation when the
     label is absent.
     """

@@ -1,6 +1,6 @@
 """Inspect FBC fragment images to read their target OCP version.
 
-``read_openshift_version_label`` reads the ``com.redhat.fbc.openshift.version``
+``read_openshift_version_label`` reads the ``dev.konflux-ci.fbc.openshift.versions``
 image label. ``resolve_ocp_version`` reads the
 ``org.opencontainers.image.base.name`` annotation tag, resolving multi-arch
 images (OCI index or Docker manifest-list) to a single platform's manifest
@@ -18,7 +18,7 @@ from release_service_utils.helpers.subprocess_cmd import run_cmd_text
 
 logger = logging.getLogger("ocp_version")
 
-FBC_OPENSHIFT_VERSION_LABEL = "com.redhat.fbc.openshift.version"
+FBC_OPENSHIFT_VERSION_LABEL = "dev.konflux-ci.fbc.openshift.versions"
 
 MULTI_ARCH_MEDIA_TYPES = {
     "application/vnd.oci.image.index.v1+json",
@@ -62,7 +62,7 @@ def read_openshift_version_label(image_ref: str) -> list[str] | None:
     """Return versions from the FBC openshift.version label, or None if absent.
 
     Inspect the image (non-raw, ``--no-tags``) and read
-    ``com.redhat.fbc.openshift.version``. A missing label is not an error; a
+    ``dev.konflux-ci.fbc.openshift.versions``. A missing label is not an error; a
     present but empty or non-array value raises ``ValueError``.
     """
     payload = json.loads(skopeo.inspect(image_ref, no_tags=True, check=True).stdout)
