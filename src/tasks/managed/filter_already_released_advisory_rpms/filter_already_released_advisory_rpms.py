@@ -7,8 +7,8 @@ advisories, validate Pulp digests for RPMs in advisories (rebuild detection),
 write RPMs still needing publishing under ``.components[].rpmsToPublish``,
 remove components with an empty list, and overwrite the snapshot file.
 
-When ``signed_pulp_domain`` is set, stop before signing if any retained RPM
-already exists in that signed Pulp domain.
+When ``signed_pulp_domain`` is set, require a validated signing checkpoint
+before retrying RPMs already present in that signed Pulp domain.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ import requests
 from release_service_utils.helpers import advisory_data
 from release_service_utils.helpers import file as file_helper
 from release_service_utils.helpers import oras_utils
+from release_service_utils.helpers import rpm_resume
 from release_service_utils.helpers import subprocess_cmd
 from release_service_utils.helpers import tekton
 from release_service_utils.helpers.logger import logger
@@ -520,14 +521,18 @@ def guard_signed_rpms(
     snapshot: dict[str, Any],
     pulp: PulpClient,
     domain: str,
+    *,
+    signing_alias: str = "",
+    oci_storage: str = "",
 ) -> None:
-    """Stop if a retained RPM already exists in the signed Pulp domain.
+    """Require a matching signed artifact when an RPM is already in signed Pulp.
 
     Check the distribution's published version and the repository's
     latest version so a stale publication cannot hide an RPM uploaded
     by an earlier run. Signed RPMs have a different SHA from the
     unsigned snapshot RPMs; any published match or latest-version
-    presence must stop a new signing run.
+    presence must stop a new signing run unless a matching signed artifact is
+    available for reuse.
     """
     logger.info("Checking signed Pulp domain %s for already-uploaded RPMs", domain)
     for component in snapshot["components"]:
@@ -554,12 +559,23 @@ def guard_signed_rpms(
                         rpm["arch"],
                     )
                 ):
-                    raise RuntimeError(
-                        f"{rpm['rpm']} is already in signed Pulp domain {domain}/{repo_name} "
-                        "while this release still needs an advisory. Stop before re-signing. "
-                        "Use the original signed RPMs to finish missing advisories; "
-                        "this pipeline cannot resume a partial release."
-                    )
+                    existing_rpm = f"{rpm['rpm']} in {domain}/{repo_name}"
+                    if not signing_alias or not oci_storage:
+                        raise RuntimeError(
+                            f"{existing_rpm} is already in signed Pulp. "
+                            "Stop before re-signing. "
+                            "This pipeline cannot resume a partial release."
+                        )
+                    inputs = rpm_resume.inputs_from_snapshot(snapshot)
+                    ref = rpm_resume.find_resume_checkpoint(oci_storage, inputs, signing_alias)
+                    if not ref:
+                        raise RuntimeError(
+                            f"{existing_rpm} already has a signed RPM, but no matching "
+                            "signing checkpoint is available. Stop before re-signing."
+                        )
+                    rpm_resume.validate_signed_artifact(ref, inputs)
+                    logger.info("Validated signed RPM artifact for retry: %s", ref)
+                    return
 
 
 def filter_snapshot(
@@ -747,7 +763,14 @@ def run(
     _write_results(results, config.snapshot_file, filtered, skip_release=False)
     if config.signed_pulp_domain:
         signed_pulp = PulpClient.from_config(ctx.pulp_config, config.signed_pulp_domain)
-        guard_signed_rpms(filtered, signed_pulp, config.signed_pulp_domain)
+        signing_alias = ctx.data.get("signOptions", {}).get("signKeyAlias", {}).get("key", "")
+        guard_signed_rpms(
+            filtered,
+            signed_pulp,
+            config.signed_pulp_domain,
+            signing_alias=signing_alias,
+            oci_storage=config.oci_storage,
+        )
 
 
 def main() -> int:
