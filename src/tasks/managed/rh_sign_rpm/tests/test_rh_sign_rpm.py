@@ -251,6 +251,91 @@ def test_run_success(
     retry_recorder.mark_unsafe_operation_completed.assert_called_once()
 
 
+def test_run_reuses_valid_signed_artifact(
+    workflow_args: dict[str, Any], request_mocks: tuple[MagicMock, MagicMock]
+) -> None:
+    """Reuse a matching signed artifact without creating another signing request."""
+    workflow_args["create_oci_artifact"] = "true"
+    create, fetch_results = request_mocks
+    retry_recorder = MagicMock()
+    ref = "oci:registry.example.com/signed@sha256:" + "a" * 64
+
+    with (
+        patch.object(task.rpm_resume, "find_resume_checkpoint", return_value=ref) as find,
+        patch.object(task.rpm_resume, "validate_signed_artifact") as validate,
+        patch.object(task.rpm_resume, "record_checkpoint") as record,
+        patch.object(
+            task.retry_safety.RetrySafetyRecorder,
+            "from_env",
+            return_value=retry_recorder,
+        ),
+    ):
+        run(**workflow_args)
+
+    inputs = {"test-rpm-1.0-1.el9.x86_64.rpm": "abc123"}
+    find.assert_called_once_with("quay.io/org/ta", inputs, "devkey1")
+    validate.assert_called_once_with(ref, inputs)
+    record.assert_not_called()
+    create.assert_not_called()
+    fetch_results.assert_not_called()
+    retry_recorder.mark_unsafe_operation_started.assert_not_called()
+    assert workflow_args["result_path"].read_text() == ref
+
+
+def test_run_records_new_signed_artifact(
+    workflow_args: dict[str, Any], request_mocks: tuple[MagicMock, MagicMock]
+) -> None:
+    """Label a new signing request and record its completed artifact."""
+    workflow_args["create_oci_artifact"] = "true"
+    create, _ = request_mocks
+
+    with (
+        patch.object(task.rpm_resume, "find_resume_checkpoint", return_value=None),
+        patch.object(task.rpm_resume, "record_checkpoint") as record,
+    ):
+        run(**workflow_args)
+
+    inputs = {"test-rpm-1.0-1.el9.x86_64.rpm": "abc123"}
+    assert create.call_args.kwargs["labels"] == {
+        internal_request.PIPELINERUN_UID_LABEL: "pipeline-uid",
+        task.rpm_resume.FINGERPRINT_LABEL: task.rpm_resume.fingerprint(inputs, "devkey1"),
+    }
+    record.assert_called_once_with(
+        "quay.io/org/ta",
+        inputs,
+        "devkey1",
+        "rpm-sign-123",
+        "oci://registry.example.com/signed@sha256:abc",
+        "1d",
+    )
+
+
+def test_run_rejects_invalid_prior_artifact(
+    workflow_args: dict[str, Any], request_mocks: tuple[MagicMock, MagicMock]
+) -> None:
+    """Stop before signing when a matching checkpoint has invalid content."""
+    workflow_args["create_oci_artifact"] = "true"
+    create, _ = request_mocks
+
+    with (
+        patch.object(
+            task.rpm_resume,
+            "find_resume_checkpoint",
+            return_value="oci:registry.example.com/signed@sha256:" + "a" * 64,
+        ),
+        patch.object(
+            task.rpm_resume,
+            "validate_signed_artifact",
+            side_effect=RuntimeError("signed artifact mismatch"),
+        ),
+        pytest.raises(RuntimeError, match="signed artifact mismatch"),
+    ):
+        run(**workflow_args)
+
+    create.assert_not_called()
+    assert not workflow_args["result_path"].exists()
+
+
 @pytest.mark.parametrize("path_arg", ["data_path", "artifacts_json_path"])
 def test_run_missing_input(
     workflow_args: dict[str, Any],

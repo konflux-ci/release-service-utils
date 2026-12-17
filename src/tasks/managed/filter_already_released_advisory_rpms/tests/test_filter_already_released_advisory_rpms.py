@@ -1028,6 +1028,73 @@ class TestGuardSignedRpms:
             filt.guard_signed_rpms(self._snapshot([self._rpm()]), pulp, "signed")
         pulp.package_exists_in_latest_version.assert_not_called()
 
+    def test_matching_checkpoint_allows_signed_rpm(self) -> None:
+        """Allow an existing signed RPM only with a validated artifact."""
+        pulp = MagicMock(spec=filt.PulpClient)
+        pulp.check_digest.return_value = filt.PulpDigestStatus.MISMATCH
+        snapshot = self._snapshot([self._rpm()])
+        ref = "oci:registry.example.com/signed@sha256:" + "a" * 64
+
+        with (
+            patch.object(filt.rpm_resume, "find_resume_checkpoint", return_value=ref) as find,
+            patch.object(filt.rpm_resume, "validate_signed_artifact") as validate,
+        ):
+            filt.guard_signed_rpms(
+                snapshot,
+                pulp,
+                "signed",
+                signing_alias="devkey1",
+                oci_storage="quay.io/org/ta",
+            )
+
+        inputs = {"new-1-1.x86_64.rpm": "unsigned-sha"}
+        find.assert_called_once_with("quay.io/org/ta", inputs, "devkey1")
+        validate.assert_called_once_with(ref, inputs)
+        pulp.package_exists_in_latest_version.assert_not_called()
+
+    def test_missing_checkpoint_blocks_signed_rpm(self) -> None:
+        """Stop when signed Pulp has an RPM without a matching checkpoint."""
+        pulp = MagicMock(spec=filt.PulpClient)
+        pulp.check_digest.return_value = filt.PulpDigestStatus.MISMATCH
+
+        with (
+            patch.object(filt.rpm_resume, "find_resume_checkpoint", return_value=None),
+            pytest.raises(RuntimeError, match="no matching signing checkpoint"),
+        ):
+            filt.guard_signed_rpms(
+                self._snapshot([self._rpm()]),
+                pulp,
+                "signed",
+                signing_alias="devkey1",
+                oci_storage="quay.io/org/ta",
+            )
+
+    def test_invalid_checkpoint_blocks_signed_rpm(self) -> None:
+        """Stop when the prior signed artifact fails validation."""
+        pulp = MagicMock(spec=filt.PulpClient)
+        pulp.check_digest.return_value = filt.PulpDigestStatus.MISMATCH
+
+        with (
+            patch.object(
+                filt.rpm_resume,
+                "find_resume_checkpoint",
+                return_value="oci:registry.example.com/signed@sha256:" + "a" * 64,
+            ),
+            patch.object(
+                filt.rpm_resume,
+                "validate_signed_artifact",
+                side_effect=RuntimeError("signed artifact mismatch"),
+            ),
+            pytest.raises(RuntimeError, match="signed artifact mismatch"),
+        ):
+            filt.guard_signed_rpms(
+                self._snapshot([self._rpm()]),
+                pulp,
+                "signed",
+                signing_alias="devkey1",
+                oci_storage="quay.io/org/ta",
+            )
+
     def test_partial_release_stops_on_first_completed_rpm(self) -> None:
         """Stop on the first already-signed RPM in a partial-release component."""
         pulp = MagicMock(spec=filt.PulpClient)
@@ -1692,6 +1759,42 @@ class TestRun:
         ):
             filt.run(cfg, res)
 
+        assert res.skip_release.read_text(encoding="utf-8") == "false"
+
+    def test_signed_guard_reuses_matching_checkpoint(self, tmp_path: Path) -> None:
+        """Pass the signing alias and OCI storage to the signed RPM guard."""
+        tarball = _make_filter_tarball(
+            tmp_path, unreleased=[_unreleased_hello()], in_advisory=[]
+        )
+        data = _data(rpm_repos=_rpm_repos())
+        data["signOptions"] = {"signKeyAlias": {"key": "devkey1"}}
+        cfg, res = _make_config_and_results(
+            tmp_path,
+            snapshot=_snapshot([{"containerImage": "quay.io/t/i@sha256:a", "name": "c1"}]),
+            data=data,
+            signed_pulp_domain="signed",
+        )
+        mock_run = _mock_run_cmd_for_oras_and_rpm(
+            ["hello-1.0-1.el9.x86_64.rpm"], filter_tarball=tarball
+        )
+        signed = MagicMock(spec=filt.PulpClient)
+        signed.check_digest.return_value = filt.PulpDigestStatus.MISMATCH
+        from_config = MagicMock(side_effect=[MagicMock(spec=filt.PulpClient), signed])
+        ref = "oci:registry.example.com/signed@sha256:" + "a" * 64
+
+        with (
+            patch.object(filt.subprocess_cmd, "run_cmd", mock_run),
+            patch.object(filt.file_helper, "sha256", return_value="sha"),
+            patch.object(filt.PulpClient, "from_config", from_config),
+            patch.object(filt.rpm_resume, "find_resume_checkpoint", return_value=ref) as find,
+            patch.object(filt.rpm_resume, "validate_signed_artifact") as validate,
+        ):
+            filt.run(cfg, res)
+
+        find.assert_called_once()
+        assert find.call_args.args[0] == "oci"
+        assert find.call_args.args[2] == "devkey1"
+        validate.assert_called_once()
         assert res.skip_release.read_text(encoding="utf-8") == "false"
 
 
