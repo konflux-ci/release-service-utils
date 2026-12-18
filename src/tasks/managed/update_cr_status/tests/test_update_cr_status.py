@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
@@ -172,6 +173,36 @@ def test_run_single_result_file(tmp_path: Path, captured_patch: list[dict]) -> N
 
     assert captured_patch[0]["payload"] == {"status": {"artifacts": {"foo": "bar"}}}
     assert captured_patch[0]["name"] == "release-cr-status"
+
+
+def test_run_logs_merged_results_including_atlas_url(
+    tmp_path: Path,
+    captured_patch: list[dict],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Log the complete merged results as JSON, including the product SBOM URL."""
+    results_dir = tmp_path / "results"
+    advisory_file = results_dir / "create-advisory-results.json"
+    sbom_file = results_dir / "mobster_product_report.json"
+    advisory = {"advisory": {"url": "https://example.com/errata/RHSA-2026:1234"}}
+    atlas_url = "https://atlas.example.com/sboms/urn:uuid:7ba8031f-0c9d-4c64-b3ad-fbc5ea7491aa"
+    sboms = {"sboms": {"product": [atlas_url]}}
+    _write(advisory_file, advisory)
+    _write(sbom_file, sboms)
+    caplog.set_level(logging.INFO, logger=update_cr_status.logger.name)
+
+    update_cr_status.run(tmp_path, "results", "default/my-release", "release", "artifacts")
+
+    prefix = "Merged results JSON:\n"
+    logged_results = [
+        msg.removeprefix(prefix) for msg in caplog.messages if msg.startswith(prefix)
+    ]
+    assert len(logged_results) == 1
+    merged = json.loads(logged_results[0])
+    assert merged == advisory | sboms
+    assert merged == captured_patch[0]["payload"]["status"]["artifacts"]
+    assert f"Merging results from {advisory_file}" in caplog.messages
+    assert f"Merging results from {sbom_file}" in caplog.messages
 
 
 def test_run_no_results_dir(tmp_path: Path, captured_patch: list[dict]) -> None:
