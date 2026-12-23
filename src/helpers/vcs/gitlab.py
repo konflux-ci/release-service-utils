@@ -213,13 +213,19 @@ def configure_git_oauth2_auth(access_token: str) -> None:
 
 
 def gitlab_project_path(repository: str) -> str:
-    """Normalize *repository* to a ``group/project`` path for the GitLab API."""
+    """Normalize *repository* to a ``group/project`` path for the GitLab API.
+
+    Accept HTTPS, ``ssh://``, scp-style ``git@host:group/project.git``, and a
+    bare ``group/project`` path.
+    """
     repo = repository.strip()
     if "://" in repo:
         path = repo.split("://", 1)[1]
         if "/" in path:
             path = path.split("/", 1)[1]
         path = path.strip("/")
+    elif "@" in repo and ":" in repo.split("@", 1)[1]:
+        path = repo.split("@", 1)[1].split(":", 1)[1].strip("/")
     else:
         path = repo.strip("/")
     if path.endswith(".git"):
