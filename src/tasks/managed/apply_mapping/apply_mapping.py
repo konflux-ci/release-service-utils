@@ -34,6 +34,7 @@ Supported tag template variables:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Executor, ThreadPoolExecutor
 import json
 import re
 import shutil
@@ -52,6 +53,7 @@ from release_service_utils.helpers import (
     tekton,
 )
 from release_service_utils.helpers.authentication import setup_ca_cert
+from release_service_utils.helpers.decorators import ExecutorWrapper, async_in_executor
 from release_service_utils.helpers.logger import logger
 from release_service_utils.helpers.subprocess_cmd import run_cmd
 
@@ -88,6 +90,8 @@ InspectFn = Callable[..., Any]
 GetArchFn = Callable[[str], list[dict]]
 FormatDateFn = Callable[[str, str], str]
 CurrentTimestampFn = Callable[[], str]
+
+_component_executor_wrapper = ExecutorWrapper()
 
 
 def _skopeo_list_repo_tags(repo: str) -> list[str]:
@@ -196,6 +200,20 @@ def _git_revision_str(component: dict) -> str:
 def _digest_sha(container_image: str) -> str:
     """Return the hex digest portion of a ``...@sha256:<hex>`` image reference."""
     return container_image.rsplit(":", 1)[-1]
+
+
+def _validated_container_image(component: dict) -> str:
+    """Return a digest-qualified component image or raise ``ValueError``."""
+    name = component.get("name")
+    container_image = component.get("containerImage") or ""
+    try:
+        image_ref.split_digest_qualified_ref(container_image)
+    except ValueError as exc:
+        raise ValueError(
+            f"Component {name} contains an invalid containerImage value. "
+            f"sha reference is required: {container_image}"
+        ) from exc
+    return container_image
 
 
 def _set_metadata_field(component: dict, key: str, value: Any) -> None:
@@ -500,17 +518,10 @@ def process_component(
     list_tags_fn: ListTagsFn = _skopeo_list_repo_tags,
     get_arch_fn: GetArchFn = _get_image_architectures,
     format_date_fn: FormatDateFn = date_format.format_date,
-) -> None:
-    """Mutate ``component`` in place: attach metadata, expand tags, translate registry URLs."""
+) -> dict:
+    """Process and return ``component`` after attaching metadata and expanding tags."""
     name = component.get("name")
-    container_image = component.get("containerImage") or ""
-    try:
-        image_ref.split_digest_qualified_ref(container_image)
-    except ValueError as exc:
-        raise ValueError(
-            f"Component {name} contains an invalid containerImage value. "
-            f"sha reference is required: {container_image}"
-        ) from exc
+    container_image = _validated_container_image(component)
 
     git_sha = _git_revision_str(component)
     build_sha = _digest_sha(container_image)
@@ -657,6 +668,10 @@ def process_component(
         udpated_component = json.load(open(temp_file.name + ".rendered.json"))
         for k, v in udpated_component.items():
             component[k] = v
+    return component
+
+
+async_process_component = async_in_executor(_component_executor_wrapper)(process_component)
 
 
 def process_components(
@@ -664,38 +679,66 @@ def process_components(
     mapping: dict,
     add_implicit_timestamp_tag: bool,
     *,
+    executor: Executor,
     inspect_fn: InspectFn = skopeo.inspect,
     list_tags_fn: ListTagsFn = _skopeo_list_repo_tags,
     get_arch_fn: GetArchFn = _get_image_architectures,
     format_date_fn: FormatDateFn = date_format.format_date,
     current_timestamp_fn: CurrentTimestampFn = date_format.current_timestamp,
 ) -> None:
-    """Process every component in ``snapshot``, applying mapping defaults from ``mapping``."""
+    """Process components concurrently with ``executor``, applying mapping defaults."""
     defaults = mapping.get("defaults") or {}
     default_tags = defaults.get("tags") or []
     default_timestamp_format = defaults.get("timestampFormat") or "%s"
     default_cgw_settings = defaults.get("contentGateway") or {}
     current_timestamp = current_timestamp_fn()
 
-    for component in snapshot.get("components") or []:
-        process_component(
-            component,
-            default_tags=default_tags,
-            default_timestamp_format=default_timestamp_format,
-            current_timestamp=current_timestamp,
-            default_cgw_settings=default_cgw_settings,
-            add_implicit_timestamp_tag=add_implicit_timestamp_tag,
-            inspect_fn=inspect_fn,
-            list_tags_fn=list_tags_fn,
-            get_arch_fn=get_arch_fn,
-            format_date_fn=format_date_fn,
-        )
+    with _component_executor_wrapper.use(executor):
+        components = snapshot.get("components") or []
+        futures = {}
+        for index, component in enumerate(components):
+            logger.info(
+                "Submitting component '%s' for processing",
+                component.get("name", f"index {index}"),
+            )
+            future = async_process_component(
+                component,
+                default_tags=default_tags,
+                default_timestamp_format=default_timestamp_format,
+                current_timestamp=current_timestamp,
+                default_cgw_settings=default_cgw_settings,
+                add_implicit_timestamp_tag=add_implicit_timestamp_tag,
+                inspect_fn=inspect_fn,
+                list_tags_fn=list_tags_fn,
+                get_arch_fn=get_arch_fn,
+                format_date_fn=format_date_fn,
+            )
+            futures[future] = (index, component.get("name", f"index {index}"))
+
+        failures: list[tuple[int, str, Exception]] = []
+        for future, (index, component_name) in futures.items():
+            try:
+                components[index] = future.result()
+                logger.info("Processed component '%s'", component_name)
+            except Exception as exc:
+                logger.exception("Failed to process component '%s'", component_name)
+                failures.append((index, component_name, exc))
+
+        if failures:
+            failures.sort(key=lambda failure: failure[0])
+            messages = "\n".join(
+                f"Component '{component_name}': {exc}" for _, component_name, exc in failures
+            )
+            raise RuntimeError(f"Failed to process component(s):\n{messages}") from failures[
+                0
+            ][2]
 
 
 def apply_mapping(
     snapshot_path: Path,
     data_path: Path | None,
     *,
+    executor: Executor,
     fail_on_empty_result: bool = False,
     add_implicit_timestamp_tag: bool = False,
     inspect_fn: InspectFn = skopeo.inspect,
@@ -756,6 +799,7 @@ def apply_mapping(
         get_arch_fn=get_arch_fn,
         format_date_fn=format_date_fn,
         current_timestamp_fn=current_timestamp_fn,
+        executor=executor,
     )
     logger.info("Mapped snapshot:")
     logger.info("%s", json.dumps(snapshot, indent=2))
@@ -766,6 +810,14 @@ def apply_mapping(
 
 def _str_to_bool(value: str) -> bool:
     return value.strip().lower() == "true"
+
+
+def _positive_int(value: str) -> int:
+    """Parse ``value`` as a strictly positive integer."""
+    parsed_value = int(value)
+    if parsed_value <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed_value
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -793,6 +845,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Append the resolved {{ timestamp }} value to each repository's tag list",
     )
+    parser.add_argument(
+        "--concurrent-limit",
+        type=_positive_int,
+        default=3,
+        help="Maximum number of components to process in parallel (default: %(default)s)",
+    )
     return parser.parse_args(argv)
 
 
@@ -802,12 +860,14 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     (result_mapped_path,) = tekton.result_paths_from_env("RESULT_MAPPED")
 
-    mapped = apply_mapping(
-        Path(args.snapshot_file),
-        Path(args.data_file),
-        fail_on_empty_result=args.fail_on_empty_result,
-        add_implicit_timestamp_tag=args.add_implicit_timestamp_tag,
-    )
+    with ThreadPoolExecutor(max_workers=args.concurrent_limit) as executor:
+        mapped = apply_mapping(
+            Path(args.snapshot_file),
+            Path(args.data_file),
+            fail_on_empty_result=args.fail_on_empty_result,
+            add_implicit_timestamp_tag=args.add_implicit_timestamp_tag,
+            executor=executor,
+        )
     result_mapped_path.write_text("true" if mapped else "false", encoding="utf-8")
     return 0
 
