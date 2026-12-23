@@ -108,7 +108,9 @@ def _next_merge_poll_interval(current_interval: float, *, base_interval: float) 
     return min(max_interval, current_interval * 2)
 
 
-def _refresh_merge_request(merge_request: Any, *, deadline: float) -> None:
+def _refresh_merge_request(
+    merge_request: Any, *, deadline: float, expected_sha: str | None = None
+) -> None:
     """Re-fetch *merge_request* from the API.
 
     ``ProjectMergeRequest`` does not include ``RefreshMixin`` in python-gitlab
@@ -131,6 +133,16 @@ def _refresh_merge_request(merge_request: Any, *, deadline: float) -> None:
         merge_request._update_attrs(dict(fresh_attrs))
     else:
         merge_request._update_attrs(dict(fresh.attributes))
+    if expected_sha is not None:
+        url = _merge_request_display_url(merge_request)
+        actual_sha = getattr(merge_request, "sha", None)
+        if actual_sha != expected_sha:
+            raise RuntimeError(
+                f"merge request {url} changed revision: expected {expected_sha}, "
+                f"found {actual_sha or 'no SHA'}"
+            )
+        if getattr(merge_request, "target_branch", None) != DEFAULT_BRANCH:
+            raise RuntimeError(f"merge request {url} changed target branch")
     if _poll_remaining_seconds(deadline) <= 0:
         _raise_merge_request_timeout(merge_request)
 
@@ -447,16 +459,19 @@ def accept_merge_request(
     *,
     request_timeout: float,
     should_remove_source_branch: bool = True,
+    expected_sha: str | None = None,
 ) -> Any:
     """Accept *merge_request* immediately and optionally drop the source branch.
 
     Call this only when GitLab reports the MR as mergeable (pipeline green when
     CI is required, or no pipeline when the project has none).
     """
+    sha_param = {"sha": expected_sha} if expected_sha is not None else {}
     merge_request.merge(
         should_remove_source_branch=should_remove_source_branch,
         timeout=request_timeout,
         max_retries=0,
+        **sha_param,
     )
     return merge_request
 
@@ -578,6 +593,7 @@ def add_merge_request_to_train(
     merge_request: Any,
     *,
     request_timeout: float,
+    expected_sha: str | None = None,
 ) -> bool | None:
     """Queue an MR: True if added, False if queued, None if trains are disabled."""
     project = get_project(
@@ -590,36 +606,28 @@ def add_merge_request_to_train(
         logger.info("merge trains are disabled for %s; using a direct merge", repository)
         return None
     path = f"/projects/{project.id}/merge_trains/merge_requests/{merge_request.iid}"
-    try:
-        gitlab_client.http_post(
-            path,
-            post_data={"auto_merge": True},
-            timeout=request_timeout,
-            max_retries=0,
-        )
-    except GitlabError as exc:
-        if getattr(exc, "response_code", None) == 409:
-            logger.info(
-                "merge request %s is already on the merge train", merge_request.web_url
-            )
-            return False
-        if getattr(exc, "response_code", None) != 400:
-            raise
+    sha_param = {"sha": expected_sha} if expected_sha is not None else {}
+    for auto_merge in (True, False):
         try:
             gitlab_client.http_post(
                 path,
-                post_data={"auto_merge": False},
+                post_data={"auto_merge": auto_merge, **sha_param},
                 timeout=request_timeout,
                 max_retries=0,
             )
-        except GitlabError as immediate_exc:
-            if getattr(immediate_exc, "response_code", None) != 409:
+        except GitlabError as exc:
+            # A pinned request can also receive 409 when its SHA no longer matches.
+            if exc.response_code == 409 and (
+                expected_sha is None or "already set to auto-merge" in str(exc).lower()
+            ):
+                logger.info(
+                    "merge request %s is already on the merge train", merge_request.web_url
+                )
+                return False
+            if not auto_merge or exc.response_code != 400:
                 raise
-            logger.info(
-                "GitLab returned 409 when adding merge request %s directly to the train",
-                merge_request.web_url,
-            )
-            return False
+        else:
+            break
     logger.info("queued merge request %s on the merge train", merge_request.web_url)
     return True
 
@@ -847,6 +855,7 @@ def push_merge_request_to_main(
     train_attempt: MergeTrainAttempt | None = None,
     cleanup_on_conflict: bool = True,
     retry_failed_pipeline: bool = False,
+    expected_sha: str | None = None,
 ) -> Any:
     """Merge *merge_request* when ready and wait until it lands on main.
 
@@ -854,6 +863,7 @@ def push_merge_request_to_main(
     enables trains. A task reusing another run's MR can queue it if needed, but
     must disable conflict cleanup so it does not delete the other run's branch.
     Otherwise poll until GitLab reports the MR mergeable, then accept it directly.
+    When supplied, require the expected revision and default target branch.
 
     Retry the specific strategy-not-ready enqueue error within the same budget.
     Re-enqueue at most twice if the train entry disappears. MR state, conflicts,
@@ -889,7 +899,7 @@ def push_merge_request_to_main(
             _raise_merge_request_timeout(merge_request, queue_error=last_queue_error)
         logger.info("checking merge request %s", _merge_request_display_url(merge_request))
         try:
-            _refresh_merge_request(merge_request, deadline=deadline)
+            _refresh_merge_request(merge_request, deadline=deadline, expected_sha=expected_sha)
         except TimeoutError:
             _raise_merge_request_timeout(merge_request, queue_error=last_queue_error)
         except GitlabError as exc:
@@ -975,6 +985,7 @@ def push_merge_request_to_main(
                         repository,
                         merge_request,
                         request_timeout=request_timeout,
+                        expected_sha=expected_sha,
                     )
                 except GitlabError as exc:
                     strategy_not_ready = (
@@ -1096,6 +1107,7 @@ def push_merge_request_to_main(
                     accept_merge_request(
                         merge_request,
                         request_timeout=request_timeout,
+                        expected_sha=expected_sha,
                     )
                 except GitlabError as exc:
                     if is_merge_not_ready_error(exc):
@@ -1115,7 +1127,9 @@ def push_merge_request_to_main(
                 else:
                     merge_accepted = True
                     try:
-                        _refresh_merge_request(merge_request, deadline=deadline)
+                        _refresh_merge_request(
+                            merge_request, deadline=deadline, expected_sha=expected_sha
+                        )
                     except GitlabError as exc:
                         if not is_transient_gitlab_error(exc):
                             raise
