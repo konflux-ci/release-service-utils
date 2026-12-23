@@ -657,6 +657,73 @@ def test_run_custom_signing_requires_notarization_credentials(
     run_script.assert_not_called()
 
 
+def test_run_custom_signing_without_notarization_skips_apple_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Do not read Apple credentials when no macOS component requests notarization."""
+    monkeypatch.setenv(
+        "SNAPSHOT_JSON",
+        json.dumps(
+            {
+                "components": [
+                    {"name": "prod", "signingOptions": {"artifactType": "pkg"}},
+                ]
+            }
+        ),
+    )
+    monkeypatch.setattr(sign_mac, "CONTENT_DIR", tmp_path)
+    _setup_mounts(tmp_path, monkeypatch)
+    _patch_ssh_setup(monkeypatch)
+    for credential in ("apple_id", "team_id", "app_specific_password"):
+        (sign_mac.MAC_SIGNING_CREDS_MOUNT / credential).unlink()
+    component_dir = tmp_path / "prod"
+    component_dir.mkdir()
+    (component_dir / "has_mac").touch()
+    (component_dir / "unsigned_mac_digest.txt").write_text("sha256:unsigned")
+
+    with (
+        mock.patch("shutil.copy2"),
+        mock.patch.object(sign_mac, "_run_custom_script") as run_script,
+    ):
+        sign_mac.run_custom_signing(
+            "quay.io/org", "uid-123", signing_script_base="/opt/mac-signing"
+        )
+
+    kwargs = run_script.call_args.kwargs
+    assert kwargs["notarize"] is False
+    assert kwargs["apple_id"] == ""
+    assert kwargs["team_id"] == ""
+    assert kwargs["app_specific_password"] == ""
+
+
+def test_run_custom_signing_windows_only_skips_apple_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Do not read Apple credentials when the run stages no macOS content at all."""
+    monkeypatch.setenv(
+        "SNAPSHOT_JSON",
+        json.dumps({"components": [{"name": "prod"}]}),
+    )
+    monkeypatch.setattr(sign_mac, "CONTENT_DIR", tmp_path)
+    _setup_mounts(tmp_path, monkeypatch)
+    _patch_ssh_setup(monkeypatch)
+    for credential in ("apple_id", "team_id", "app_specific_password"):
+        (sign_mac.MAC_SIGNING_CREDS_MOUNT / credential).unlink()
+    component_dir = tmp_path / "prod"
+    component_dir.mkdir()
+    # No has_mac flag file: this run stages Windows content only.
+
+    with (
+        mock.patch("shutil.copy2"),
+        mock.patch.object(sign_mac, "_run_custom_script") as run_script,
+    ):
+        sign_mac.run_custom_signing(
+            "quay.io/org", "uid-123", signing_script_base="/opt/mac-signing"
+        )
+
+    run_script.assert_not_called()
+
+
 def test_run_custom_signing_requires_script_base(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
