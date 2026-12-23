@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Collect Konflux signing configuration parameters from a Kubernetes ConfigMap.
+"""Collect Konflux signing configuration parameters.
 
-Retrieve keyless signing parameters from the cluster-config ConfigMap and write
-them to Tekton result files. If the ConfigMap is not found, output empty strings
-for all parameters except enableKeylessSigning which defaults to "false".
+Retrieve keyless signing parameters from the cluster-config ConfigMap and
+extract the attestation verification public key from the EnterpriseContractPolicy
+JSON, then write them to Tekton result files. If the ConfigMap is not found,
+output empty strings for ConfigMap parameters except enableKeylessSigning which
+defaults to "false".
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +20,7 @@ from release_service_utils.helpers import kubectl
 from release_service_utils.helpers import tekton
 from release_service_utils.helpers.logger import logger
 
-RESULT_KEYS = (
+REQUIRED_RESULT_KEYS = (
     "enableKeylessSigning",
     "defaultOIDCIssuer",
     "rekorExternalUrl",
@@ -29,15 +33,20 @@ RESULT_KEYS = (
     "tektonChainsIdentity",
 )
 
+OPTIONAL_RESULT_KEYS = ("conformaPubKey",)
+
+RESULT_KEYS = (*REQUIRED_RESULT_KEYS, *OPTIONAL_RESULT_KEYS)
+
 USAGE = """\
 usage: python3 -m collect_signing_params [--config-map-name NAME] \
-[--config-map-namespace NAMESPACE]
+[--config-map-namespace NAMESPACE] [--default-public-key KEY]
 
-Collect signing parameters from a Kubernetes ConfigMap and write them to
-Tekton result files. All result file path environment variables are required;
-the script exits with code 1 if any are missing.
+Collect signing parameters from a Kubernetes ConfigMap and the
+EnterpriseContractPolicy JSON, and write them to Tekton result files. All
+required result file path environment variables must be set; the script exits
+with code 1 if any are missing.
 
-environment variables (all required):
+environment variables (required):
   RESULT_ENABLE_KEYLESS_SIGNING   Path to enableKeylessSigning result file
   RESULT_DEFAULT_OIDC_ISSUER      Path to defaultOIDCIssuer result file
   RESULT_REKOR_EXTERNAL_URL       Path to rekorExternalUrl result file
@@ -49,9 +58,14 @@ environment variables (all required):
   RESULT_BUILD_IDENTITY_REGEXP    Path to buildIdentityRegexp result file
   RESULT_TEKTON_CHAINS_IDENTITY   Path to tektonChainsIdentity result file
 
+environment variables (optional):
+  RESULT_CONFORMA_PUB_KEY         Path to conformaPubKey result file
+  ENTERPRISE_CONTRACT_POLICY      JSON representation of EnterpriseContractPolicy
+
 optional arguments:
   --config-map-name NAME      ConfigMap name (default: cluster-config)
   --config-map-namespace NS   ConfigMap namespace (default: konflux-info)
+  --default-public-key KEY    Fallback public key when ECP has no publicKey
 """
 
 
@@ -117,6 +131,43 @@ def extract_signing_params_from_configmap(
     return params
 
 
+def extract_public_key_from_policy(
+    policy_json: str | None, default_public_key: str = ""
+) -> str:
+    """Return ``publicKey`` from an EnterpriseContractPolicy JSON, or a default.
+
+    Accepts either an ``EnterpriseContractPolicy`` spec JSON or a full resource
+    JSON containing a ``spec`` object.
+    Falls back to *default_public_key* when *policy_json* is absent/empty or
+    does not specify a non-empty ``publicKey``.
+
+    Args:
+        policy_json: Raw JSON string of the EnterpriseContractPolicy, or None.
+        default_public_key: Fallback key returned when ECP defines no publicKey.
+
+    Returns:
+        The resolved public key reference, or *default_public_key*.
+
+    """
+    if policy_json is None or not policy_json.strip():
+        return default_public_key
+    try:
+        policy = json.loads(policy_json)
+    except json.JSONDecodeError as exc:
+        raise ValueError("EnterpriseContractPolicy is not valid JSON") from exc
+    if not isinstance(policy, dict):
+        raise ValueError("EnterpriseContractPolicy must be a JSON object")
+    spec = policy.get("spec", policy)
+    if not isinstance(spec, dict):
+        raise ValueError("EnterpriseContractPolicy 'spec' must be a JSON object")
+    key = spec.get("publicKey")
+    if key is None:
+        return default_public_key
+    if not isinstance(key, str):
+        raise ValueError("EnterpriseContractPolicy 'publicKey' must be a string")
+    return key.strip() or default_public_key
+
+
 def write_result_files(params: dict[str, str], result_paths: dict[str, Path]) -> None:
     """Write signing parameters to Tekton result files.
 
@@ -126,6 +177,8 @@ def write_result_files(params: dict[str, str], result_paths: dict[str, Path]) ->
 
     """
     for key in RESULT_KEYS:
+        if key in OPTIONAL_RESULT_KEYS and key not in result_paths:
+            continue
         result_path = result_paths[key]
         value = params.get(key, "")
         result_path.write_text(value, encoding="utf-8")
@@ -136,18 +189,26 @@ def collect_signing_params(
     config_map_name: str,
     config_map_namespace: str,
     result_paths: dict[str, Path],
+    enterprise_contract_policy: str | None = None,
+    default_public_key: str = "",
 ) -> dict[str, str]:
-    """Collect signing parameters from a ConfigMap and write to result files.
+    """Collect signing parameters from a ConfigMap and ECP and write result files.
 
     Args:
         config_map_name: The name of the ConfigMap to read.
         config_map_namespace: The namespace where the ConfigMap is located.
         result_paths: A dictionary mapping result keys to their file paths.
+        enterprise_contract_policy: Optional EnterpriseContractPolicy JSON string.
+        default_public_key: Fallback public key when ECP has no publicKey.
 
     Returns:
         The collected signing parameters as a dictionary.
 
     """
+    public_key = extract_public_key_from_policy(
+        enterprise_contract_policy, default_public_key=default_public_key
+    )
+
     logger.info(
         "Collecting signing params from ConfigMap %s/%s",
         config_map_namespace,
@@ -163,6 +224,7 @@ def collect_signing_params(
         logger.info("Using empty signing parameters with keyless signing disabled")
         params = get_empty_signing_params()
 
+    params["conformaPubKey"] = public_key
     write_result_files(params, result_paths)
     return params
 
@@ -180,6 +242,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = tekton.tekton_argument_parser("collect_signing_params")
     parser.add_argument("--config-map-name", default="cluster-config")
     parser.add_argument("--config-map-namespace", default="konflux-info")
+    parser.add_argument("--default-public-key", default="")
     parser.add_argument("-h", "--help", action="store_true")
 
     args = parser.parse_args(argv)
@@ -230,11 +293,16 @@ def main(argv: list[str] | None = None) -> int:
         "buildIdentityRegexp": build_identity_regexp_path,
         "tektonChainsIdentity": tekton_chains_identity_path,
     }
+    conforma_pub_key_path = os.environ.get("RESULT_CONFORMA_PUB_KEY")
+    if conforma_pub_key_path:
+        result_paths["conformaPubKey"] = Path(conforma_pub_key_path)
 
     collect_signing_params(
         config_map_name=args.config_map_name,
         config_map_namespace=args.config_map_namespace,
         result_paths=result_paths,
+        enterprise_contract_policy=os.environ.get("ENTERPRISE_CONTRACT_POLICY"),
+        default_public_key=args.default_public_key,
     )
     return 0
 
