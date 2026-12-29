@@ -24,6 +24,7 @@ def merge_results_dir(results_dir: Path) -> dict[str, Any]:
 
     result_files = [path for path in results_dir.rglob("*") if path.is_file()]
     for results_file in sorted(result_files):
+        logger.info("Merging results from %s", results_file)
         content = file.load_json_dict(results_file)
         # Merge with array concatenation for array fields and object merging
         merged = json_merge.merge_concat_arrays(merged, content)
@@ -66,6 +67,7 @@ def run(
     """Merge the results files and patch them into the resource status."""
     results_dir = file.resolve_path_under_base(data_dir, results_dir_path)
     results = merge_results_dir(results_dir)
+    logger.info("Merged results JSON:\n%s", json.dumps(results, indent=2))
     patch_status(resource, resource_type, status_key, results)
     logger.info("Updated status.%s of %s %s", status_key, resource_type, resource)
 
