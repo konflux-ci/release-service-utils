@@ -59,6 +59,9 @@ class PushJob:
 
     origin_digest: str
     name: str
+    # Backward compatibility: None for old components with no version. Drop
+    # the | None once every component has a version.
+    version: str | None
     container_image: str
     repository_url: str
     tag: str
@@ -82,6 +85,9 @@ class MigrationJob:
     source_repo: str
     migration_digest: str
     name: str
+    # Backward compatibility: None for old components with no version. Drop
+    # the | None once every component has a version.
+    version: str | None
     repository_url: str
     migration_tag: str
     source_auth_file: Path
@@ -266,7 +272,7 @@ def push_image(job: PushJob) -> dict[str, str]:
     """Push a single image to a destination repository.
 
     Skip the push when the destination already holds the expected digest.
-    Returns a dict with ``name`` and ``url`` keys.
+    Returns a dict with ``name``, ``version`` and ``url`` keys.
     """
     dest_auth_file = create_dest_auth_file(job.repository_url)
     try:
@@ -287,21 +293,33 @@ def push_image(job: PushJob) -> dict[str, str]:
         # whole push is skipped as before.
         if image_exists and not job.copy_bundle_migrations:
             logger.info(
-                "Component push skipped (source digest exists at destination): %s (%s)",
+                "Component push skipped (source digest exists at destination): "
+                "name: %s version: %s (%s)",
                 job.name,
+                job.version,
                 job.container_image,
             )
-            return {"name": job.name, "url": dest_ref}
+            return {
+                "name": job.name,
+                "version": job.version,
+                "url": dest_ref,
+            }
 
         if image_exists:
             logger.info(
-                "Image already at destination; reconciling attached artifacts only: %s (%s)",
+                "Image already at destination; reconciling attached artifacts only: "
+                "name: %s version: %s (%s)",
                 job.name,
+                job.version,
                 job.container_image,
             )
         else:
             logger.info(
-                "Pushing component: %s to %s:%s", job.name, job.repository_url, job.tag
+                "Pushing component name: %s version: %s to %s:%s",
+                job.name,
+                job.version,
+                job.repository_url,
+                job.tag,
             )
 
         docker_config_dir = create_combined_docker_config(job.source_auth_file, dest_auth_file)
@@ -397,7 +415,11 @@ def push_image(job: PushJob) -> dict[str, str]:
             "Pushed snapshot image",
             details={"name": job.name, "reference": dest_ref},
         )
-        return {"name": job.name, "url": dest_ref}
+        return {
+            "name": job.name,
+            "version": job.version,
+            "url": dest_ref,
+        }
     finally:
         dest_auth_file.unlink(missing_ok=True)
 
@@ -413,16 +435,19 @@ def push_migration_artifact(job: MigrationJob) -> None:
 
         if destination_digest is not None and destination_digest == job.migration_digest:
             logger.info(
-                "Migration artifact push skipped (already exists at destination): %s (%s)",
+                "Migration artifact push skipped (already exists at destination): "
+                "name: %s version: %s (%s)",
                 job.name,
+                job.version,
                 f"{job.source_repo}@{job.migration_digest}",
             )
             return
 
         migration_source = f"{job.source_repo}@{job.migration_digest}"
         logger.info(
-            "Pushing migration artifact for component: %s to %s:%s",
+            "Pushing migration artifact for component name: %s version: %s to %s:%s",
             job.name,
+            job.version,
             job.repository_url,
             job.migration_tag,
         )
@@ -473,6 +498,9 @@ class _ResolvedComponent:
     """Result of resolving a single component's metadata before job submission."""
 
     name: str
+    # Backward compatibility: None for old components with no version. Drop
+    # the | None once every component has a version.
+    version: str | None
     container_image: str
     arches: list[str]
     oses: list[str]
@@ -498,6 +526,9 @@ def _resolve_component(
     """Resolve image metadata, auth, and source container for a single component."""
     container_image = component["containerImage"]
     name = component["name"]
+    # Backward compatibility: use .get so components with no version work.
+    # Change to component["version"] once every component has a version.
+    version = component.get("version")
 
     source_auth_file = create_source_auth_file(container_image)
 
@@ -560,6 +591,7 @@ def _resolve_component(
 
     return _ResolvedComponent(
         name=name,
+        version=version,
         container_image=container_image,
         arches=arches,
         oses=oses,
@@ -598,6 +630,7 @@ def _build_component_jobs(
                     PushJob(
                         origin_digest=resolved.source_container_digest,
                         name=resolved.name,
+                        version=resolved.version,
                         container_image=resolved.source_container,
                         repository_url=repository_url,
                         tag=resolved.source_tag,
@@ -617,6 +650,7 @@ def _build_component_jobs(
                     PushJob(
                         origin_digest=resolved.origin_digest,
                         name=resolved.name,
+                        version=resolved.version,
                         container_image=resolved.container_image,
                         repository_url=repository_url,
                         tag=tag,
@@ -637,6 +671,7 @@ def _build_component_jobs(
                         PushJob(
                             origin_digest=resolved.source_container_digest,
                             name=resolved.name,
+                            version=resolved.version,
                             container_image=resolved.source_container,
                             repository_url=repository_url,
                             tag=f"{tag}-source",
@@ -657,6 +692,7 @@ def _build_component_jobs(
                         source_repo=resolved.source_repo,
                         migration_digest=resolved.migration_digest,
                         name=resolved.name,
+                        version=resolved.version,
                         repository_url=repository_url,
                         migration_tag=resolved.migration_tag,
                         source_auth_file=resolved.source_auth_file,
@@ -771,6 +807,7 @@ def run(
                         "arches": resolved.arches,
                         "oses": resolved.oses,
                         "name": resolved.name,
+                        "version": resolved.version,
                         "shasum": resolved.origin_digest,
                         "urls": [],
                     }
@@ -806,9 +843,10 @@ def run(
         for auth_file in source_auth_files:
             auth_file.unlink(missing_ok=True)
 
-    images_by_name = {img["name"]: img for img in results_json["images"]}
+    images_by_key = {(img["name"], img["version"]): img for img in results_json["images"]}
     for push_result in push_results:
-        images_by_name[push_result["name"]]["urls"].append(push_result["url"])
+        key = (push_result["name"], push_result["version"])
+        images_by_key[key]["urls"].append(push_result["url"])
 
     results_dir.mkdir(parents=True, exist_ok=True)
     results_file = results_dir / "push-snapshot-results.json"

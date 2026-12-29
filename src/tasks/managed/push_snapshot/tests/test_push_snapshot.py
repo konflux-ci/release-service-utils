@@ -30,10 +30,18 @@ def _default_snapshot(components: list[dict] | None = None) -> dict:
         or [
             {
                 "name": "comp1",
+                "version": "stable",
                 "containerImage": "registry.io/image1@sha256:abc123",
                 "repositories": [{"url": "prod.io/loc1", "tags": ["v1.0", "latest"]}],
                 "pushSourceContainer": False,
-            }
+            },
+            {
+                "name": "comp1",
+                "version": "nightly",
+                "containerImage": "registry.io/image2@sha256:def456",
+                "repositories": [{"url": "prod.io/loc2", "tags": ["v1.0", "latest"]}],
+                "pushSourceContainer": False,
+            },
         ],
     }
 
@@ -316,6 +324,7 @@ class TestRunJob:
         return push_snapshot.PushJob(
             origin_digest="sha256:abc",
             name="comp1",
+            version="stable",
             container_image="reg.io/img@sha256:abc",
             repository_url="prod.io/loc",
             tag="v1",
@@ -385,6 +394,7 @@ class TestPushImage:
                     push_snapshot.PushJob(
                         origin_digest="sha256:abc123",
                         name="comp1",
+                        version="stable",
                         container_image="reg.io/img@sha256:abc123",
                         repository_url="prod.io/repo",
                         tag="v1.0",
@@ -395,7 +405,47 @@ class TestPushImage:
                     )
                 )
 
-        assert result == {"name": "comp1", "url": "prod.io/repo:v1.0"}
+        assert result == {
+            "name": "comp1",
+            "version": "stable",
+            "url": "prod.io/repo:v1.0",
+        }
+
+    # Backward compatibility: can be removed once every component has a version.
+    def test_result_has_none_version_for_old_component(self, tmp_path: Path) -> None:
+        """An old component with no version returns ``version`` None in its result."""
+        source_auth = tmp_path / "src_auth.json"
+        source_auth.write_text("{}", encoding="utf-8")
+
+        with patch(f"{TASK}.create_dest_auth_file") as mock_dest_auth:
+            dest_file = tmp_path / "dest_auth.json"
+            dest_file.write_text("{}", encoding="utf-8")
+            mock_dest_auth.return_value = dest_file
+
+            with patch(
+                f"{TASK}.oras_utils.oras_resolve",
+                return_value="sha256:abc123",
+            ):
+                result = push_snapshot.push_image(
+                    push_snapshot.PushJob(
+                        origin_digest="sha256:abc123",
+                        name="comp1",
+                        version=None,
+                        container_image="reg.io/img@sha256:abc123",
+                        repository_url="prod.io/repo",
+                        tag="v1.0",
+                        platform="",
+                        source_auth_file=source_auth,
+                        retries=0,
+                        copy_bundle_migrations=False,
+                    )
+                )
+
+        assert result == {
+            "name": "comp1",
+            "version": None,
+            "url": "prod.io/repo:v1.0",
+        }
 
     def test_performs_cosign_copy(self, tmp_path: Path) -> None:
         """Fall back to cosign copy when bundle migration copying is disabled."""
@@ -420,6 +470,7 @@ class TestPushImage:
                                 push_snapshot.PushJob(
                                     origin_digest="sha256:abc123",
                                     name="comp1",
+                                    version="stable",
                                     container_image="reg.io/img@sha256:abc123",
                                     repository_url="prod.io/repo",
                                     tag="v1.0",
@@ -441,7 +492,11 @@ class TestPushImage:
         mock_cosign.assert_called_once_with(
             "reg.io/img@sha256:abc123", "prod.io/repo:v1.0", config_dir, only="att,sbom"
         )
-        assert result == {"name": "comp1", "url": "prod.io/repo:v1.0"}
+        assert result == {
+            "name": "comp1",
+            "version": "stable",
+            "url": "prod.io/repo:v1.0",
+        }
 
     def test_does_not_mark_unsafe_before_local_setup_completes(self, tmp_path: Path) -> None:
         """Do not mark retry safety unsafe when local auth setup fails."""
@@ -464,6 +519,7 @@ class TestPushImage:
                             push_snapshot.PushJob(
                                 origin_digest="sha256:abc123",
                                 name="comp1",
+                                version="stable",
                                 container_image="reg.io/img@sha256:abc123",
                                 repository_url="prod.io/repo",
                                 tag="v1.0",
@@ -509,6 +565,7 @@ class TestPushImage:
                                 push_snapshot.PushJob(
                                     origin_digest="sha256:abc",
                                     name="comp1",
+                                    version="stable",
                                     container_image="reg.io/img@sha256:abc",
                                     repository_url="prod.io/repo",
                                     tag="v1.0",
@@ -582,6 +639,7 @@ class TestPushImage:
                                 push_snapshot.PushJob(
                                     origin_digest="sha256:abc",
                                     name="comp1",
+                                    version="stable",
                                     container_image="reg.io/img@sha256:abc",
                                     repository_url="prod.io/repo",
                                     tag="v1.0",
@@ -661,6 +719,7 @@ class TestPushImage:
                                 push_snapshot.PushJob(
                                     origin_digest="sha256:abc",
                                     name="comp1",
+                                    version="stable",
                                     container_image="reg.io/img@sha256:abc",
                                     repository_url="prod.io/repo",
                                     tag="v1.0",
@@ -744,6 +803,7 @@ class TestPushImage:
                                 push_snapshot.PushJob(
                                     origin_digest="sha256:index",
                                     name="comp1",
+                                    version="stable",
                                     container_image="reg.io/img@sha256:index",
                                     repository_url="prod.io/repo",
                                     tag="v1.0",
@@ -807,6 +867,7 @@ class TestPushImage:
                                     push_snapshot.PushJob(
                                         origin_digest="sha256:abc",
                                         name="comp1",
+                                        version="stable",
                                         container_image="reg.io/img@sha256:abc",
                                         repository_url="prod.io/repo",
                                         tag="v1.0",
@@ -828,7 +889,11 @@ class TestPushImage:
             to_auth=dest_file,
             recursive=False,
         )
-        assert result == {"name": "comp1", "url": "prod.io/repo:v1.0"}
+        assert result == {
+            "name": "comp1",
+            "version": "stable",
+            "url": "prod.io/repo:v1.0",
+        }
 
     def test_skips_entirely_when_present_and_copying_disabled(self, tmp_path: Path) -> None:
         """Skip discovery and copy when the image is present and copying is off."""
@@ -848,6 +913,7 @@ class TestPushImage:
                                 push_snapshot.PushJob(
                                     origin_digest="sha256:abc",
                                     name="comp1",
+                                    version="stable",
                                     container_image="reg.io/img@sha256:abc",
                                     repository_url="prod.io/repo",
                                     tag="v1.0",
@@ -861,7 +927,11 @@ class TestPushImage:
         mock_discover.assert_not_called()
         mock_skopeo.assert_not_called()
         mock_oras.assert_not_called()
-        assert result == {"name": "comp1", "url": "prod.io/repo:v1.0"}
+        assert result == {
+            "name": "comp1",
+            "version": "stable",
+            "url": "prod.io/repo:v1.0",
+        }
 
     def test_retries_on_failure(self, tmp_path: Path) -> None:
         """Retry a failed copy and succeed on the next attempt."""
@@ -888,6 +958,7 @@ class TestPushImage:
                 push_snapshot.PushJob(
                     origin_digest="sha256:abc",
                     name="comp1",
+                    version="stable",
                     container_image="reg.io/img@sha256:abc",
                     repository_url="prod.io/repo",
                     tag="v1.0",
@@ -930,6 +1001,7 @@ class TestPushImage:
                     push_snapshot.PushJob(
                         origin_digest="sha256:abc",
                         name="comp1",
+                        version="stable",
                         container_image="reg.io/img@sha256:abc",
                         repository_url="prod.io/repo",
                         tag="v1.0",
@@ -964,6 +1036,7 @@ class TestPushMigrationArtifact:
                             source_repo="reg.io/repo",
                             migration_digest="sha256:mig123",
                             name="comp1",
+                            version="stable",
                             repository_url="prod.io/dest",
                             migration_tag="migration-v1",
                             source_auth_file=source_auth,
@@ -990,6 +1063,7 @@ class TestPushMigrationArtifact:
                             source_repo="reg.io/repo",
                             migration_digest="sha256:mig123",
                             name="comp1",
+                            version="stable",
                             repository_url="prod.io/dest",
                             migration_tag="migration-v1",
                             source_auth_file=source_auth,
@@ -1062,9 +1136,10 @@ def run_mocks(tmp_path: Path) -> Generator[types.SimpleNamespace, None, None]:
             [], 0, stdout='{"mediaType": "my_media_type"}', stderr=""
         )
         m_resolve.return_value = "sha256:origin123"
-        m_push.return_value = {
-            "name": "comp1",
-            "url": "prod.io/loc1:v1.0",
+        m_push.side_effect = lambda job: {
+            "name": job.name,
+            "version": job.version,
+            "url": f"{job.repository_url}:{job.tag}",
         }
         yield types.SimpleNamespace(
             src_auth=src_auth,
@@ -1115,6 +1190,7 @@ class TestRun:
                 "components": [
                     {
                         "name": "comp1",
+                        "version": "stable",
                         "containerImage": "reg.io/img@sha256:abc",
                         "repositories": [{"url": "prod.io/loc"}],
                     }
@@ -1135,21 +1211,70 @@ class TestRun:
             )
 
     def test_basic_push_flow(self, tmp_path: Path, run_mocks) -> None:
-        """Push each tag of a single component and write the results file."""
+        """Push each tag of both versions and keep each version's name, shasum and URLs."""
         snapshot_file = tmp_path / "snapshot.json"
         _write_json(snapshot_file, _default_snapshot())
         data_file = tmp_path / "data.json"
         _write_json(data_file, _default_data())
         results_dir = tmp_path / "results"
 
+        run_mocks.resolve.side_effect = lambda ref, **kwargs: ref.split("@")[-1]
+
         push_snapshot.run(snapshot_file, data_file, results_dir, 5, 0, False)
 
-        assert run_mocks.push_image.call_count == 2
+        # Two versions, two tags each.
+        assert run_mocks.push_image.call_count == 4
         results_file = results_dir / "push-snapshot-results.json"
         assert results_file.is_file()
         results = json.loads(results_file.read_text(encoding="utf-8"))
-        assert results["images"][0]["name"] == "comp1"
-        assert results["images"][0]["shasum"] == "sha256:origin123"
+        by_version = {img["version"]: img for img in results["images"]}
+
+        assert by_version["stable"]["name"] == "comp1"
+        assert by_version["stable"]["shasum"] == "sha256:abc123"
+        assert sorted(by_version["stable"]["urls"]) == [
+            "prod.io/loc1:latest",
+            "prod.io/loc1:v1.0",
+        ]
+
+        assert by_version["nightly"]["name"] == "comp1"
+        assert by_version["nightly"]["shasum"] == "sha256:def456"
+        assert sorted(by_version["nightly"]["urls"]) == [
+            "prod.io/loc2:latest",
+            "prod.io/loc2:v1.0",
+        ]
+
+    # Backward compatibility: can be removed once every component has a version.
+    def test_basic_push_flow_without_version(self, tmp_path: Path, run_mocks) -> None:
+        """Same as test_basic_push_flow for an old component with no version."""
+        snapshot_file = tmp_path / "snapshot.json"
+        _write_json(
+            snapshot_file,
+            _default_snapshot(
+                [
+                    {
+                        "name": "comp1",
+                        "containerImage": "registry.io/image1@sha256:abc123",
+                        "repositories": [{"url": "prod.io/loc1", "tags": ["v1.0", "latest"]}],
+                        "pushSourceContainer": False,
+                    }
+                ]
+            ),
+        )
+        data_file = tmp_path / "data.json"
+        _write_json(data_file, _default_data())
+        results_dir = tmp_path / "results"
+
+        run_mocks.resolve.side_effect = lambda ref, **kwargs: ref.split("@")[-1]
+
+        push_snapshot.run(snapshot_file, data_file, results_dir, 5, 0, False)
+
+        assert run_mocks.push_image.call_count == 2
+        results = json.loads((results_dir / "push-snapshot-results.json").read_text())
+        image = results["images"][0]
+        assert image["name"] == "comp1"
+        assert image["version"] is None
+        assert image["shasum"] == "sha256:abc123"
+        assert sorted(image["urls"]) == ["prod.io/loc1:latest", "prod.io/loc1:v1.0"]
 
     def test_source_container_push(self, tmp_path: Path, run_mocks) -> None:
         """Push the source container tag alongside the main and tag-source pushes."""
@@ -1160,6 +1285,7 @@ class TestRun:
                 [
                     {
                         "name": "comp1",
+                        "version": "stable",
                         "containerImage": "reg.io/img@sha256:abc",
                         "repositories": [{"url": "prod.io/loc", "tags": ["v1"]}],
                         "pushSourceContainer": True,
@@ -1185,6 +1311,7 @@ class TestRun:
                 [
                     {
                         "name": "comp1",
+                        "version": "stable",
                         "containerImage": "reg.io/img@sha256:abc",
                         "repositories": [{"url": "prod.io/loc", "tags": ["v1"]}],
                         "pushSourceContainer": True,
@@ -1247,6 +1374,7 @@ class TestRun:
                 [
                     {
                         "name": "comp1",
+                        "version": "stable",
                         "containerImage": "reg.io/img@sha256:abc",
                         "repositories": [{"url": "prod.io/loc", "tags": ["v1"]}],
                         "pushSourceContainer": False,
@@ -1277,6 +1405,7 @@ class TestRun:
                 source_repo="reg.io/img",
                 migration_digest="sha256:migdigest",
                 name="comp1",
+                version="stable",
                 repository_url="prod.io/loc",
                 migration_tag="mig-tag-v1",
                 source_auth_file=run_mocks.src_auth,
@@ -1349,6 +1478,7 @@ class TestRun:
                 [
                     {
                         "name": "comp1",
+                        "version": "stable",
                         "containerImage": "registry.io/image1@sha256:abc123",
                         "repositories": [{"url": "prod.io/loc1", "tags": ["v1", "v2", "v3"]}],
                         "pushSourceContainer": False,
@@ -1372,7 +1502,11 @@ class TestRun:
             time.sleep(0.05)
             with lock:
                 active -= 1
-            return {"name": job.name, "url": f"{job.repository_url}:{job.tag}"}
+            return {
+                "name": job.name,
+                "version": job.version,
+                "url": f"{job.repository_url}:{job.tag}",
+            }
 
         run_mocks.push_image.side_effect = fake_push_image
 
@@ -1397,6 +1531,7 @@ class TestRun:
                 [
                     {
                         "name": f"comp{i}",
+                        "version": "stable",
                         "containerImage": "registry.io/shared@sha256:shared123",
                         "repositories": [{"url": f"prod.io/loc{i}", "tags": ["v1"]}],
                         "pushSourceContainer": False,
@@ -1421,7 +1556,11 @@ class TestRun:
             time.sleep(0.05)
             with lock:
                 active -= 1
-            return {"name": job.name, "url": f"{job.repository_url}:{job.tag}"}
+            return {
+                "name": job.name,
+                "version": job.version,
+                "url": f"{job.repository_url}:{job.tag}",
+            }
 
         run_mocks.push_image.side_effect = fake_push_image
 
@@ -1445,6 +1584,7 @@ class TestRun:
                 [
                     {
                         "name": "comp1",
+                        "version": "stable",
                         "containerImage": "registry.io/image1@sha256:abc123",
                         "repositories": [{"url": "prod.io/loc1", "tags": ["v1"]}],
                         "pushSourceContainer": True,
@@ -1478,7 +1618,11 @@ class TestRun:
                 assert main_started.wait(
                     timeout=2
                 ), "main image job never overlapped with source container job"
-            return {"name": job.name, "url": f"{job.repository_url}:{job.tag}"}
+            return {
+                "name": job.name,
+                "version": job.version,
+                "url": f"{job.repository_url}:{job.tag}",
+            }
 
         run_mocks.push_image.side_effect = fake_push_image
 
@@ -1491,6 +1635,7 @@ class TestRun:
         components = [
             {
                 "name": f"comp{i}",
+                "version": "stable",
                 "containerImage": f"registry.io/image{i}@sha256:abc123",
                 "repositories": [{"url": "prod.io/loc1", "tags": ["v1.0"]}],
                 "pushSourceContainer": False,
