@@ -6,7 +6,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from release_service_utils.helpers import file, internal_request, retry_safety, tekton
+from release_service_utils.helpers import (
+    file,
+    internal_request,
+    retry_safety,
+    rpm_resume,
+    tekton,
+)
 from release_service_utils.helpers.logger import logger
 
 _DEFAULT_KERBEROS_KEYTAB = "keytab"
@@ -95,6 +101,25 @@ def run(
     )
     request_timeout_seconds = int(request_timeout)
 
+    resume_inputs: dict[str, str] | None = None
+    if create_oci_artifact == "true":
+        resume_inputs = rpm_resume.inputs_from_artifact_json(artifacts_json)
+        signing_alias = params["signing_alias"]
+        prior_artifact = rpm_resume.find_resume_checkpoint(
+            oci_storage, resume_inputs, signing_alias
+        )
+        if prior_artifact:
+            rpm_resume.validate_signed_artifact(prior_artifact, resume_inputs)
+            logger.info("Reusing signed RPMs OCI artifact: %s", prior_artifact)
+            result_path.write_text(prior_artifact, encoding="utf-8")
+            return
+
+    labels = {internal_request.PIPELINERUN_UID_LABEL: pipeline_run_uid}
+    if resume_inputs is not None:
+        labels[rpm_resume.FINGERPRINT_LABEL] = rpm_resume.fingerprint(
+            resume_inputs, params["signing_alias"]
+        )
+
     logger.info("Creating InternalRequest to sign RPMs...")
     try:
         retry_safety_recorder.mark_unsafe_operation_started(
@@ -104,7 +129,7 @@ def run(
         ir_name = internal_request.create(
             "direct-rpm-signing",
             params=params,
-            labels={internal_request.PIPELINERUN_UID_LABEL: pipeline_run_uid},
+            labels=labels,
             sync=True,
             timeout=request_timeout_seconds,
             service_account=service_account,
@@ -124,6 +149,15 @@ def run(
     if not signed_rpms_oci_artifact:
         raise RuntimeError("signed_rpms_oci_artifact not found in InternalRequest results")
     logger.info("Signed RPMs OCI artifact: %s", signed_rpms_oci_artifact)
+    if resume_inputs is not None:
+        rpm_resume.record_checkpoint(
+            oci_storage,
+            resume_inputs,
+            params["signing_alias"],
+            ir_name,
+            signed_rpms_oci_artifact,
+            oci_artifact_expires_after,
+        )
     result_path.write_text(signed_rpms_oci_artifact, encoding="utf-8")
 
 
