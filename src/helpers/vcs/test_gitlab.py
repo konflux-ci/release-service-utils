@@ -30,6 +30,8 @@ def _stub_merge_request_reload(
             "merge_status": getattr(merge_request, "merge_status", None),
             "detailed_merge_status": getattr(merge_request, "detailed_merge_status", None),
             "merge_commit_sha": getattr(merge_request, "merge_commit_sha", None),
+            "sha": getattr(merge_request, "sha", None),
+            "target_branch": getattr(merge_request, "target_branch", None),
             "web_url": merge_request.web_url,
         }
         # Prefer plain dicts so refresh uses ``_attrs`` like python-gitlab.
@@ -499,13 +501,32 @@ def test_add_merge_request_to_train_handles_immediate_add_conflict() -> None:
     )
     client.http_post.side_effect = [
         GitlabError("checks passed", response_code=400),
-        GitlabError("already queued", response_code=409),
+        GitlabError("Merge request is already set to Auto-Merge", response_code=409),
     ]
 
     assert not gitlab.add_merge_request_to_train(
-        client, "g/r", merge_request, request_timeout=10
+        client, "g/r", merge_request, request_timeout=10, expected_sha="abc123"
     )
     assert client.http_post.call_count == 2
+
+
+def test_add_merge_request_to_train_pins_sha_on_fallback() -> None:
+    """Send the validated SHA on both requests and propagate a SHA conflict."""
+    client = _mock_gitlab_client()
+    merge_request = mock.Mock(iid=7)
+    client.http_post.side_effect = [
+        GitlabError("checks passed", response_code=400),
+        GitlabError("SHA does not match HEAD", response_code=409),
+    ]
+
+    with pytest.raises(GitlabError, match="SHA does not match HEAD"):
+        gitlab.add_merge_request_to_train(
+            client, "g/r", merge_request, request_timeout=10, expected_sha="abc123"
+        )
+    assert [call.kwargs["post_data"] for call in client.http_post.call_args_list] == [
+        {"auto_merge": True, "sha": "abc123"},
+        {"auto_merge": False, "sha": "abc123"},
+    ]
 
 
 def test_add_merge_request_to_train_when_disabled() -> None:
@@ -1133,6 +1154,8 @@ def test_push_merge_request_to_main_merges_when_ready(
             "merge_status": merge_request.merge_status,
             "detailed_merge_status": merge_request.detailed_merge_status,
             "merge_commit_sha": merge_request.merge_commit_sha,
+            "sha": "validated-sha",
+            "target_branch": "main",
             "head_pipeline": merge_request.head_pipeline,
             "web_url": merge_request.web_url,
         }
@@ -1150,13 +1173,55 @@ def test_push_merge_request_to_main_merges_when_ready(
         "feat",
         timeout_seconds=10,
         use_merge_train=False,
+        expected_sha="validated-sha",
     )
     assert out is merge_request
     merge_request.merge.assert_called_once_with(
         should_remove_source_branch=True,
         timeout=10.0,
         max_retries=0,
+        sha="validated-sha",
     )
+
+
+@pytest.mark.parametrize(
+    ("change_after_accept", "field", "message"),
+    [(True, "sha", "changed revision"), (False, "target_branch", "changed target branch")],
+)
+def test_push_merge_request_to_main_rejects_changed_mr(
+    change_after_accept: bool, field: str, message: str
+) -> None:
+    """Reject a changed revision or target branch during merge polling."""
+    merge_request = mock.Mock(
+        web_url="https://gitlab.example.com/g/r/-/merge_requests/1",
+        state="opened",
+        sha="validated-sha",
+        target_branch="main",
+        merge_status="can_be_merged",
+        detailed_merge_status="mergeable",
+        head_pipeline=None,
+    )
+    _stub_merge_request_reload(merge_request)
+
+    def _merge(**_kwargs: object) -> None:
+        merge_request.state = "merged"
+        setattr(merge_request, field, "changed")
+
+    merge_request.merge.side_effect = _merge
+    if not change_after_accept:
+        setattr(merge_request, field, "changed")
+    with pytest.raises(RuntimeError, match=message):
+        gitlab.push_merge_request_to_main(
+            _mock_gitlab_client(),
+            "g/r",
+            merge_request,
+            "feat",
+            timeout_seconds=10,
+            use_merge_train=False,
+            expected_sha="validated-sha",
+        )
+
+    assert merge_request.merge.called is change_after_accept
 
 
 def test_push_merge_request_to_main_queues_train_and_recognizes_fast_forward(
@@ -1167,6 +1232,8 @@ def test_push_merge_request_to_main_queues_train_and_recognizes_fast_forward(
     merge_request.web_url = "https://gitlab.example.com/g/r/-/merge_requests/7"
     merge_request.iid = 7
     merge_request.state = "opened"
+    merge_request.sha = "validated-sha"
+    merge_request.target_branch = "main"
     merge_request.merge_status = "cannot_be_merged"
     merge_request.detailed_merge_status = "ci_must_pass"
     merge_request.merge_commit_sha = None
@@ -1191,12 +1258,17 @@ def test_push_merge_request_to_main_queues_train_and_recognizes_fast_forward(
         poll_interval_seconds=1,
         use_merge_train=True,
         train_attempt=attempt,
+        expected_sha="validated-sha",
     )
 
     assert out is merge_request
     assert merge_request.merge_commit_sha is None
     merge_request.merge.assert_not_called()
     client.http_post.assert_called_once()
+    assert client.http_post.call_args.kwargs["post_data"] == {
+        "auto_merge": True,
+        "sha": "validated-sha",
+    }
     assert attempt.queued_by_this_run
 
 
