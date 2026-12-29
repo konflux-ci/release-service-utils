@@ -487,6 +487,8 @@ def run_custom_signing(
     This function is specific to the sign-and-push-to-internal-oci workflow.
     Select a remote script and signing identity for each component's artifact type.
     Support destination Quay URLs, entitlements artifacts, and origin-based tagging.
+    Read the Apple notarization credentials only when a macOS component requests
+    notarization, since they may not be mounted otherwise.
     """
     snapshot = json.loads(os.environ["SNAPSHOT_JSON"])
     quay_url = quay_url.rstrip("/")
@@ -506,16 +508,23 @@ def run_custom_signing(
     signing_identity = (MAC_SIGNING_CREDS_MOUNT / "signing_identity").read_text().strip()
     quay_user = (QUAY_SECRET_MOUNT / "username").read_text().strip()
     quay_pass = (QUAY_SECRET_MOUNT / "password").read_text().strip()
-    apple_id = (MAC_SIGNING_CREDS_MOUNT / "apple_id").read_text().strip()
-    team_id = (MAC_SIGNING_CREDS_MOUNT / "team_id").read_text().strip()
-    app_specific_password = (
-        (MAC_SIGNING_CREDS_MOUNT / "app_specific_password").read_text().strip()
-    )
+
+    # The Apple notarization credentials are only mounted when notarization is
+    # requested; reading them unconditionally breaks runs without notarization.
+    apple_id = ""
+    team_id = ""
+    app_specific_password = ""
     if any(
         (component.get("signingOptions") or {}).get("notarize", False)
         for component in mac_components
-    ) and not all((apple_id, team_id, app_specific_password)):
-        raise ValueError("Missing Apple notarization credentials for notarized components")
+    ):
+        apple_id = (MAC_SIGNING_CREDS_MOUNT / "apple_id").read_text().strip()
+        team_id = (MAC_SIGNING_CREDS_MOUNT / "team_id").read_text().strip()
+        app_specific_password = (
+            (MAC_SIGNING_CREDS_MOUNT / "app_specific_password").read_text().strip()
+        )
+        if not all((apple_id, team_id, app_specific_password)):
+            raise ValueError("Missing Apple notarization credentials for notarized components")
 
     ssh_dir = Path("/tmp/.ssh")
     ssh_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
