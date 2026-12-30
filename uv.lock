@@ -2613,15 +2613,15 @@ wheels = [
 
 [[package]]
 name = "python-gitlab"
-version = "9.0.0"
+version = "9.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "requests" },
     { name = "requests-toolbelt" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/58/de/830a85a101f582af0034ce88eacab350f2d33a7cde0f3daafed8fae27424/python_gitlab-9.0.0.tar.gz", hash = "sha256:8ab69bcdaae17adb04cb3b9574e5ec6a527ede379d84e1c4794cf3374caeddc6", size = 423455, upload-time = "2026-11-28T06:00:37.215Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ec/0b/03a4495c2c5884e4a314f16c7dbfe22007e779606c275569bbac33b67b84/python_gitlab-9.1.0.tar.gz", hash = "sha256:1042639bd1422bff8231472bfb708166ce4f7252bf7c78efe1e5f6033267bffa", size = 431903, upload-time = "2026-12-23T07:29:03.152Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/91/79/851eba642e3db411c05c72e8d8e7cefbc4bd78174b1ec667b8c5b31172ad/python_gitlab-9.0.0-py3-none-any.whl", hash = "sha256:836872e0ec9aabb084420698fc37a122e76a0b9db27b086f12ddb921aa9099fa", size = 159676, upload-time = "2026-11-28T06:00:35.598Z" },
+    { url = "https://files.pythonhosted.org/packages/86/8a/77653770c5f08fd546ad51a3abb57a0c14a2831cdb4ff7b77a3444913b34/python_gitlab-9.1.0-py3-none-any.whl", hash = "sha256:70facb651aa05adc344cb4ea7b27868853f766c67bfbd4e4742dba9440a0f2b4", size = 161616, upload-time = "2026-12-23T07:29:01.41Z" },
 ]
 
 [[package]]
